@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.14.0
+// @version      3.14.1
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -364,6 +364,7 @@
   let resumeCount = 0, lastResumeLog = 0;
   function playbackWatchdog() {
     if (!running) return;
+    refreshLiveUI();
     const v = getVideo();
     if (!v || !isFinite(v.duration) || v.duration <= 0 || v.ended) return;
 
@@ -575,7 +576,7 @@
       if (el.ended || (isFinite(el.duration) && el.currentTime >= el.duration - 0.3)) { done = true; break; }
       if (el.paused) el.play().catch(() => {});
       if (!fast && Math.abs(el.playbackRate - CFG.rate) > 0.05) el.playbackRate = CFG.rate;
-      if (!fast && Date.now() - lastTick > 10000) {
+      if (!fast && Date.now() - lastTick > 2000) {
         lastTick = Date.now();
         setStatus(`${tag} ${mmss(el.currentTime)} / ${mmss(el.duration)} · ${CFG.rate}x`);
       }
@@ -873,6 +874,26 @@
     }
     if (rateEl) rateEl.value = CFG.rate;
     renderPanel();
+  }
+
+  // 运行中每秒刷新"剩余/已用/进度条"。
+  // 之前这些只在 renderPanel() 里更新，而 renderPanel 一节课才调一次，
+  // 所以计时永远停在 0秒。
+  function refreshLiveUI() {
+    if (!panel || !running) return;
+    const ela = dur((Date.now() - RUN.start) / 1000);
+    const left = Math.max(0, RUN.total - RUN.done);
+    if (cntEl) cntEl.textContent = left
+      ? `${left} 节剩余（共 ${RUN.total} 节）`
+      : `收尾中（共 ${RUN.total} 节）`;
+    if (etaEl) etaEl.textContent = left
+      ? `剩余 ${left} 节 · 已用 ${ela}`
+      : `收尾中 · 已用 ${ela}`;
+    if (progWrap && RUN.total > 0) {
+      progWrap.style.display = '';
+      progBar.style.width = Math.min(100, RUN.done / RUN.total * 100) + '%';
+      progTxt.textContent = `${RUN.done} / ${RUN.total}`;
+    }
   }
 
   function renderPanel() {
