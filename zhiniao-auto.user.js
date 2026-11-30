@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.3.0
+// @version      3.5.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -65,6 +65,15 @@
     DUR[id] = Math.round(sec);
     try { localStorage.setItem('zna.dur', JSON.stringify(DUR)); } catch (e) {}
   }
+  // 培训班级缓存：{ classId: { n: 待处理节数, mins: 待处理总片长 } }
+  let CLS = {};
+  try { CLS = JSON.parse(localStorage.getItem('zna.cls') || '{}'); } catch (e) { CLS = {}; }
+  function saveCls(id, n, mins) {
+    if (!id || !n) return;
+    CLS[id] = { n, mins: Math.round(mins || 0) };
+    try { localStorage.setItem('zna.cls', JSON.stringify(CLS)); } catch (e) {}
+  }
+
   // 一项的片长（分钟）：接口给的 costTime 优先，其次缓存
   function minsOf(it) {
     if (it && isFinite(it.mins) && it.mins > 0) return it.mins;
@@ -126,12 +135,19 @@
         state: c.classState,                  // 1 进行中 / 2 已结束
       }));
       logx('我的培训班', CLASSES.length);
+      setTimeout(prefetchClassSizes, 0);     // 自动补齐各班总片长
     } else if (kind === 'courses' && Array.isArray(b) && b.length) {
       COURSES = b.map(c => ({
         id: c.courseId, name: c.name, done: !!c.haveLearned,
         mins: parseFloat(c.costTime) || 0,
       }));
       logx('培训班课程', COURSES.length);
+      // 顺手记下这个班的规模，下次在「培训班列表」页就能预估了
+      const m = (location.hash || '').match(/myTrainingCourseList\/(\d+)/);
+      if (m) {
+        const todo = COURSES.filter(c => !c.done);
+        saveCls(m[1], todo.length, todo.reduce((a, c) => a + (isFinite(c.mins) ? c.mins : 0), 0));
+      }
     } else if (kind === 'mycourse' && Array.isArray(b.courseArr)) {
       MYCOURSES = b.courseArr.map(c => ({
         id: c.courseId, name: c.courseName || '',
@@ -162,6 +178,44 @@
       logx('任务累计', TASKS.length);
     }
     renderPanel();
+  }
+
+  // ==================== 1b. 抓请求签名头，用于主动查片长 ====================
+  // 平台每个请求带 headermap(nonce+sign) + sid。实测签名**不绑 URL 参数**，
+  // 所以抓到一份就能重放任意接口（只读 GET），不必逐个进班。
+  let AUTH = null;
+  (function hookAuth() {
+    const SRH = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+      try {
+        if (/^headermap$/i.test(k)) { AUTH = AUTH || {}; AUTH.headermap = v; }
+        else if (/^sid$/i.test(k)) { AUTH = AUTH || {}; AUTH.sid = v; }
+      } catch (e) {}
+      return SRH.apply(this, arguments);
+    };
+    const of = window.fetch;
+    window.fetch = function (input, init) {
+      try {
+        const h = (init && init.headers) || (input && input.headers);
+        if (h) {
+          const get = k => (h.get ? h.get(k) : h[k]);
+          if (get('headermap')) { AUTH = AUTH || {}; AUTH.headermap = get('headermap'); }
+          if (get('sid')) { AUTH = AUTH || {}; AUTH.sid = get('sid'); }
+        }
+      } catch (e) {}
+      return of.apply(this, arguments);
+    };
+  })();
+
+  const API_BASE = 'https://app-cloud.zhi-niao.com/learn/app/clientapi/';
+  async function apiGet(path) {
+    if (!AUTH || !AUTH.headermap) return null;
+    try {
+      const r = await fetch(API_BASE + path + (path.includes('?') ? '&' : '?') + 'os=99',
+        { credentials: 'include', headers: AUTH });
+      const j = await r.json();
+      return j && String(j.code) === '0' ? j.body : null;
+    } catch (e) { return null; }
   }
 
   // ==================== 2. 环境补丁 ====================
@@ -204,35 +258,58 @@
     return cap(COURSES.filter(c => !c.done));
   }
 
-  function estText() {
+  // 统一统计：n = 待处理「节」数（不是"个培训班"），sumMin = 总片长(分钟)
+  function stats() {
+    const k = currentKind();
+
+    // 培训班列表：单位是「班」，要换算成节数
+    if (k === 'classlist') {
+      const cls = cap(CLASSES.filter(c => +c.state === 1));
+      const known = cls.filter(c => CLS[c.id] && CLS[c.id].n > 0);
+      const perN = known.length ? known.reduce((a, c) => a + CLS[c.id].n, 0) / known.length : 0;
+      const perM = known.length ? known.reduce((a, c) => a + CLS[c.id].mins, 0) / known.length : 0;
+      return {
+        n: Math.round(perN * cls.length),
+        sumMin: perM * cls.length,
+        known: known.length, total: cls.length, byClass: true,
+      };
+    }
+
     const list = pendingList();
-    const n = list.length;
-    const known = list.map(minsOf).filter(m => m > 0);
-    const sumMin = known.reduce((a, b) => a + b, 0);
-    const avgSec = known.length ? (sumMin / known.length) * 60 : 0;
+    const mins = list.map(minsOf);
+    const ok = mins.filter(m => m > 0);
+    const perM = ok.length ? ok.reduce((a, b) => a + b, 0) / ok.length : 0;
+    return {
+      n: list.length,
+      sumMin: ok.reduce((a, b) => a + b, 0) + perM * (list.length - ok.length),
+      known: ok.length, total: list.length, byClass: false,
+    };
+  }
+
+  function estText() {
+    const st = stats();
 
     if (running) {
       const ela = (Date.now() - RUN.start) / 1000;
-      let out = `已用 ${dur(ela)} · 完成 ${RUN.done}/${RUN.total || '?'}`;
-      const left = Math.max(0, RUN.total - RUN.done);
-      if (left > 0 && avgSec > 0) {
-        const perItem = CFG.mode === 'fast' ? CFG.fastPer : avgSec / CFG.rate;
-        out += ` · 预计剩 ${dur(left * perItem)}`;
-      }
-      return out;
+      return `已用 ${dur(ela)} · 完成 ${RUN.done}/${RUN.total || '?'}`;
     }
 
-    if (!n) return '';
-    let out = `快刷 ≈ ${dur(n * CFG.fastPer)}`;
-    if (known.length) {
-      // 已知项按实际，未知项按已知均值补
-      const perMin = sumMin / known.length;
-      const totalMin = sumMin + perMin * (n - known.length);
-      out += ` · 慢刷 ${CFG.rate}x ≈ ${dur(totalMin * 60 / CFG.rate)}`;
-      out += known.length < n ? ` (${known.length}/${n} 已知片长，余按均值补)` : '';
+    if (!st.n) {
+      if (!st.total) return '';
+      return st.byClass
+        ? (prefetching ? '正在预取各班课程…' : '暂无片长数据（签名头未捕获，刷新页面）')
+        : '暂无片长数据，慢刷耗时无法预估';
+    }
+
+    let out = `快刷 ≈ ${dur(st.n * CFG.fastPer)}`;
+    if (st.sumMin > 0) {
+      out += ` · 慢刷 ${CFG.rate}x ≈ ${dur(st.sumMin * 60 / CFG.rate)}`;
+      if (st.byClass && st.known < st.total) out += ` (${st.known}/${st.total} 班已统计，余按均值补)`;
+      else if (!st.byClass && st.known < st.total) out += ` (${st.known}/${st.total} 已知片长，余按均值补)`;
     } else {
       out += ' · 慢刷 片长未知';
     }
+    if (st.byClass) out += ` · 共 ${st.n} 节`;
     return out;
   }
 
@@ -348,6 +425,32 @@
       renderPanel();
     }
     return ok;
+  }
+
+  // ==================== 5. 预取：不进班也算得出总时长 ====================
+  let prefetching = false;
+  async function prefetchClassSizes() {
+    if (prefetching || !AUTH) return;
+    const need = CLASSES.filter(c => +c.state === 1)
+                         .filter(c => !CLS[c.id] || !CLS[c.id].n);
+    if (!need.length) return;
+
+    prefetching = true;
+    setStatus(`预取课程数 0/${need.length}`);
+    let i = 0;
+    for (const c of need) {
+      const body = await apiGet(`trainingclass/queryCourse.do?trainingClassId=${c.id}`);
+      if (Array.isArray(body) && body.length) {
+        const todo = body.filter(x => !x.haveLearned);
+        saveCls(c.id, todo.length,
+          todo.reduce((a, x) => a + (parseFloat(x.costTime) || 0), 0));
+      }
+      setStatus(`预取课程数 ${++i}/${need.length}`);
+      renderPanel();
+    }
+    prefetching = false;
+    setStatus('');
+    renderPanel();
   }
 
   // ==================== 5a. 我的课程入口 ====================
@@ -539,9 +642,7 @@
       ? `已载入 ${n} ${unit} · 本批 ${CFG.all ? '全部' : CFG.batch + ' 个'}`
       : '等待数据…';
     if (etaEl) {
-      const pend = pendingList().length;
-      etaEl.textContent = estText()
-        || (!n ? '' : !pend ? '本批无可处理项' : '暂无片长数据，慢刷耗时无法预估');
+      etaEl.textContent = estText() || (!n ? '' : '本批无可处理项');
     }
     if (btnRun) { btnRun.textContent = running ? '运行中…' : '开始本批'; btnRun.disabled = running; }
     if (btnStop) btnStop.disabled = !running;
