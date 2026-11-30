@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      4.0.0
+// @version      4.0.1
 // @description  知鸟 zhi-niao.com 自动完成学习任务（培训班/我的课程/学习地图）+ V4 AI 答题助手（考试只给建议，绝不代替交卷）。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -1034,6 +1034,54 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     });
     document.body.appendChild(d);
     EXAM.card = d;
+
+    // ---- 可拖拽（标题栏），位置记忆 ----
+    const savePos = () => {
+      try { localStorage.setItem('zna.aipos', JSON.stringify({ l: d.style.left, t: d.style.top })); } catch (e) {}
+    };
+    const toFree = () => { d.style.right = 'auto'; d.style.bottom = 'auto'; };
+
+    try {
+      const pos = JSON.parse(localStorage.getItem('zna.aipos') || 'null');
+      if (pos && pos.l) {
+        toFree();
+        const c = clampPos(parseFloat(pos.l) || 0, parseFloat(pos.t) || 0, d);
+        d.style.left = c.l + 'px';
+        d.style.top = c.t + 'px';
+      }
+    } catch (e) {}
+
+    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    d.addEventListener('mousedown', e => {
+      if (!e.target.closest('#zna-ai-drag')) return;
+      const r = d.getBoundingClientRect();
+      dragging = true;
+      sx = e.clientX; sy = e.clientY; ox = r.left; oy = r.top;
+      toFree();
+      d.style.left = r.left + 'px';
+      d.style.top = r.top + 'px';
+      e.preventDefault();
+    });
+    document.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      const c = clampPos(ox + e.clientX - sx, oy + e.clientY - sy, d);
+      d.style.left = c.l + 'px';
+      d.style.top = c.t + 'px';
+    });
+    document.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      savePos();
+    });
+    // 窗口变化后重新夹取
+    window.addEventListener('resize', () => {
+      if (!d.style.left) return;
+      const c = clampPos(parseFloat(d.style.left) || 0, parseFloat(d.style.top) || 0, d);
+      d.style.left = c.l + 'px';
+      d.style.top = c.t + 'px';
+      savePos();
+    });
+
     return d;
   }
 
@@ -1043,9 +1091,10 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     const conf = advice ? Math.round(advice.confidence * 100) : 0;
     const confColor = !advice ? '#8b8f96' : conf >= 60 ? '#4ade80' : conf >= 35 ? '#e0b341' : '#f87171';
     d.innerHTML = `
-      <div style="display:flex;justify-content:space-between;margin-bottom:6px">
-        <b style="color:#4aa8ff">AI 答题建议</b>
-        <span id="zna-ai-x" style="cursor:pointer;color:#888">✕</span>
+      <div id="zna-ai-drag" style="display:flex;justify-content:space-between;align-items:center;
+        margin-bottom:6px;cursor:move;user-select:none">
+        <b style="color:#4aa8ff">AI 答题建议 ⠿</b>
+        <span id="zna-ai-x" style="cursor:pointer;color:#888;padding:0 2px">✕</span>
       </div>
       <div style="font-size:11px;color:#9aa0a6;margin-bottom:4px">${q.type || '选择题'} · ${q.opts.length} 个选项</div>
       <div style="font-size:12px;color:#ddd;line-height:1.45;max-height:52px;overflow:auto;margin-bottom:6px">${q.stem.slice(0, 90)}</div>
@@ -1123,10 +1172,13 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
   let launcher = null;
 
   // 把坐标夹进可视区（面板宽 236、标题栏高约 34）
-  function clampPos(left, top) {
-    const W = panel ? (panel.offsetWidth || 236) : 236;
+  function clampPos(left, top, el) {
+    const node = el || panel;
+    const W = node ? (node.offsetWidth || 236) : 236;
+    // 高度取实际值（卡片比主面板高）；初次未渲染时退回 40 保证标题栏可见
+    const H = node ? (node.offsetHeight || 40) : 40;
     const maxL = Math.max(0, window.innerWidth - W - 8);
-    const maxT = Math.max(0, window.innerHeight - 40);
+    const maxT = Math.max(0, window.innerHeight - H);
     return {
       l: Math.min(Math.max(0, left), maxL),
       t: Math.min(Math.max(0, top), maxT),

@@ -269,7 +269,7 @@ faceImgUploaded: null       recognitionStatus: 0    isAutoSubmit: 0
 - ✅ JSON mode + 400 回退 + 修复重试 + 收紧解析
 - ✅ 单选/多选统一 schema
 - ✅ 考试页扫描：`.exam_question_box` → 容器 `id` 去重 → 串行请求
-- ✅ 建议卡：题干 + 建议选项 + 置信度配色 + 解析 + `[填入 X（不提交）]`
+- ✅ 建议卡：题干 + 建议选项 + 置信度配色 + 解析 + `[填入 X（不提交）]`；**标题栏可拖拽**，位置记忆在 `localStorage.zna.aipos`，越界自动夹回
 - ✅ 反作弊体检：`invigilationLevel > 0` 或要求人脸/签名 → 直接停手
 - ✅ 面板 AI 配置区：端点 / Key / 模型 / 测试连接
 
