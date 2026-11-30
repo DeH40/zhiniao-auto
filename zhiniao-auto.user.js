@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      4.4.0
+// @version      4.4.1
 // @description  知鸟 zhi-niao.com 自动完成学习任务（培训班/我的课程/学习地图）+ V4 AI 答题助手（考试只给建议，绝不代替交卷）。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -1480,6 +1480,7 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     document.body.appendChild(launcher);
   }
   let liveRate, liveRateVal, parallelEl, parallelismEl;
+  let aiToggleEl, aiSetEl, aiStateEl, aiSetOpen = false;   // AI 配置区默认折叠
   let llmUrlEl, llmKeyEl, llmModelEl, llmTestBtn, llmStEl, llmPasteBtn;
   let btnMain, progWrap, progBar, progTxt, setBox, setToggle, modeTxt;
   let setOpen = true;          // 设置区是否展开
@@ -1604,6 +1605,15 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     if (allEl) allEl.checked = CFG.all;
     if (audibleEl) audibleEl.checked = CFG.keepAudible;
     if (parallelEl) parallelEl.checked = CFG.parallel;
+
+    // AI 配置区：默认折叠，标题里显示是否已配置
+    if (aiSetEl) aiSetEl.style.display = aiSetOpen ? '' : 'none';
+    if (aiToggleEl) aiToggleEl.firstChild.textContent = (aiSetOpen ? '▾ ' : '▸ ') + 'AI 答题配置 · ';
+    if (aiStateEl) {
+      const ready = !!(LLM.apiKey && LLM.baseURL);
+      aiStateEl.textContent = ready ? `已配置（${LLM.model || '默认模型'}）` : '未配置';
+      aiStateEl.style.color = ready ? '#4ade80' : '#e0b341';
+    }
     if (parallelismEl) {
       parallelismEl.value = CFG.parallelism;
       parallelismEl.disabled = !CFG.parallel;
@@ -1710,7 +1720,10 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
           <b style="color:#eee">macOS</b>：系统设置 → 锁定屏幕 → 关闭显示器后不进入睡眠 / 或终端跑 <code>caffeinate -dims</code>
         </div>
         <div style="margin-top:8px;border-top:1px solid #2a2a33;padding-top:7px">
-          <div style="font-size:11px;color:#9aa0a6;margin-bottom:4px">AI 答题 · 仅考试给建议</div>
+          <div id="zna-ai-toggle" style="font-size:11px;color:#8b8f96;cursor:pointer;user-select:none">
+            ▸ AI 答题配置 · <span id="zna-ai-state">未配置</span>
+          </div>
+          <div id="zna-ai-set" style="display:none;margin-top:6px">
           <input id="zna-llm-url" placeholder="接口地址" style="width:100%;box-sizing:border-box;margin-bottom:4px;
             background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:3px 5px;font-size:11px">
           <div style="display:flex;gap:4px;margin-bottom:4px">
@@ -1722,6 +1735,7 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
             background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:3px 5px;font-size:11px">
           <button id="zna-llm-test" style="width:100%">测试连接</button>
           <div id="zna-llm-st" style="font-size:10px;color:#8b8f96;margin-top:4px;line-height:1.4"></div>
+          </div>
         </div>
 
         <button id="zna-refetch" style="width:100%;margin-top:7px">刷新页面重载数据</button>
@@ -1753,6 +1767,11 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     audibleEl = panel.querySelector('#zna-audible');
     parallelEl = panel.querySelector('#zna-parallel');
     parallelismEl = panel.querySelector('#zna-parallelism');
+    aiToggleEl = panel.querySelector('#zna-ai-toggle');
+    aiSetEl = panel.querySelector('#zna-ai-set');
+    aiStateEl = panel.querySelector('#zna-ai-state');
+    aiToggleEl.onclick = () => { aiSetOpen = !aiSetOpen; renderPanel(); };
+
     llmUrlEl = panel.querySelector('#zna-llm-url');
     llmKeyEl = panel.querySelector('#zna-llm-key');
     llmModelEl = panel.querySelector('#zna-llm-model');
