@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.5.0
+// @version      3.6.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -93,7 +93,7 @@
   let TASKS = [];          // 当前地图的任务（跨关卡累积）
   let LIST_HASH = '';
   let running = false, stopFlag = false, lastReport = null;
-  const RUN = { start: 0, done: 0, total: 0 };
+  const RUN = { start: 0, done: 0, total: 0, kind: null };
 
   // ==================== 1. 钩 XHR ====================
   (function hookXHR() {
@@ -219,9 +219,25 @@
   }
 
   // ==================== 2. 环境补丁 ====================
-  function nukeDialogs() {
+  // 已知的干扰弹窗（含"评分/评价"——课程播完后必弹，会盖住页面导致后续找不到 video）
+  const BLOCK_WORDS = /窗口最大化|保持最大化|倍速异常|请勿切换|请勿离开|提交评分|课程评分|请评分|评价课程|给个好评/;
+  // 这些是业务内容，绝不能删
+  const KEEP_WORDS = /考试|答题|问卷|题目|验证码|人脸|实名/;
+
+  /**
+   * @param aggressive 运行中传 true：除了已知干扰弹窗，任何短小且非题目类的
+   *                   遮罩弹窗一并移除。否则等待循环里会被死锁 30 秒。
+   */
+  function nukeDialogs(aggressive) {
     document.querySelectorAll('.MuiDialog-root,.MuiDialog-container,.MuiBackdrop-root').forEach(el => {
-      if (/窗口最大化|保持最大化|倍速异常|请勿切换|请勿离开/.test(el.textContent || '')) el.remove();
+      const t = (el.textContent || '').trim();
+      if (KEEP_WORDS.test(t)) return;
+      const known = BLOCK_WORDS.test(t);
+      const blocking = aggressive && el.classList.contains('MuiDialog-root') && t.length < 300;
+      if (known || blocking) {
+        el.remove();
+        if (aggressive && !known) logx('移除阻塞弹窗：' + t.slice(0, 20));
+      }
     });
   }
   ['requestFullscreen', 'webkitRequestFullscreen'].forEach(k => {
@@ -231,7 +247,7 @@
     Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
     Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
   } catch (e) {}
-  setInterval(nukeDialogs, 800);
+  setInterval(() => nukeDialogs(running), 800);
 
   // ==================== 3. 通用工具 ====================
   const getVideo = () => {
@@ -319,7 +335,7 @@
     const t0 = Date.now();
     while (Date.now() - t0 < sec * 1000) {
       if (stopFlag) return null;
-      nukeDialogs();
+      nukeDialogs(running);
       const r = fn();
       if (r) return r;
       await sleep(300);
@@ -361,7 +377,11 @@
       return el && isFinite(el.duration) && el.duration > 5 ? el : null;
     }, CFG.metaTimeout);
 
-    if (!v) { log(`${tag} ✗ ${label.slice(0, 16)} 无视频/超时`, 'bad'); return false; }
+    if (!v) {
+      const blocked = document.querySelector('.MuiDialog-root');
+      log(`${tag} ✗ ${label.slice(0, 16)} ${blocked ? '被弹窗挡住' : '无视频/超时'}`, 'bad');
+      return false;
+    }
 
     const d = v.duration, fast = CFG.mode === 'fast';
     saveDur(courseId, d);                 // 学到就存，下次估得准
@@ -383,7 +403,7 @@
     let done = false;
     while (Date.now() - t0 < limit) {
       if (stopFlag) return false;
-      nukeDialogs();
+      nukeDialogs(true);
       const el = getVideo();
       if (!el) break;
       if (el.ended || (isFinite(el.duration) && el.currentTime >= el.duration - 0.3)) { done = true; break; }
@@ -578,7 +598,8 @@
     const est = estText();                       // 必须在 running=true 之前算，否则会走"已用"分支
 
     running = true; stopFlag = false;
-    RUN.total = pendingList().length;
+    RUN.kind = kind;
+    RUN.total = stats().n || pendingList().length;   // 按「节」计，不是按「班」计
     RUN.start = Date.now(); RUN.done = 0;
     renderPanel();
 
@@ -597,11 +618,13 @@
     }
 
     running = false;
+    RUN.kind = null;
     setStatus('');
     renderPanel();
   }
 
   function currentKind() {
+    if (running && RUN.kind) return RUN.kind;   // 运行中锁定入口类型，避免跳到 courseDetail 后误判"未见入口页"
     const h = location.hash;
     if (h.includes('studyMap') || h.includes('studyDetail')) return 'map';
     if (h.includes('myTrainingCourseList')) return 'class';
