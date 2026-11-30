@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.8.0
+// @version      3.10.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -93,6 +93,7 @@
   let TASKS = [];          // 当前地图的任务（跨关卡累积）
   let LIST_HASH = '';
   let running = false, stopFlag = false, lastReport = null;
+  const ENDED_OK = new Set();   // 收到过 isPlayEnd:1 的 courseId（累计，不只看最后一次）
   const RUN = { start: 0, done: 0, total: 0, kind: null };
 
   // ==================== 1. 钩 XHR ====================
@@ -120,7 +121,12 @@
       return O.apply(this, arguments);
     };
     XMLHttpRequest.prototype.send = function (body) {
-      if (this.__zurl && this.__zurl.includes('reportLearnProgress') && typeof body === 'string') lastReport = body;
+      if (this.__zurl && this.__zurl.includes('reportLearnProgress') && typeof body === 'string') {
+        lastReport = body;
+        if (body.indexOf('"isPlayEnd":1') >= 0) {
+          try { const j = JSON.parse(body); if (j.courseId) ENDED_OK.add(j.courseId); } catch (e) {}
+        }
+      }
       return S.apply(this, arguments);
     };
   })();
@@ -228,16 +234,36 @@
    * @param aggressive 运行中传 true：除了已知干扰弹窗，任何短小且非题目类的
    *                   遮罩弹窗一并移除。否则等待循环里会被死锁 30 秒。
    */
+  /**
+   * 清理干扰弹窗。
+   *
+   * ⚠️ 绝对不要对 .MuiDialog-root 调 remove()！
+   *    这些节点由 React 管理，强行摘掉会让虚拟 DOM 与真实 DOM 失配，
+   *    后续 React 卸载时会抛 NotFoundError(removeChild)，整个 SPA 白屏。
+   *    只做两件事：① 点它自己的按钮让它正常关闭；② 隐藏 + 穿透点击。
+   */
   function nukeDialogs(aggressive) {
-    document.querySelectorAll('.MuiDialog-root,.MuiDialog-container,.MuiBackdrop-root').forEach(el => {
+    document.querySelectorAll('.MuiDialog-root').forEach(el => {
       const t = (el.textContent || '').trim();
       if (KEEP_WORDS.test(t)) return;
       const known = BLOCK_WORDS.test(t);
-      const blocking = aggressive && el.classList.contains('MuiDialog-root') && t.length < 300;
-      if (known || blocking) {
-        el.remove();
-        if (aggressive && !known) logx('移除阻塞弹窗：' + t.slice(0, 20));
-      }
+      if (!known && !(aggressive && t.length < 300)) return;
+      if (el.dataset.znhHidden === '1') return;
+
+      // ① 优先让它自己关：点按钮 / 按 ESC
+      const btn = [...el.querySelectorAll('button,[role="button"],span')].find(b =>
+        b.children.length === 0 &&
+        /^(知道了|确定|好的|我知道了|提交评分|关闭|×|稍后|跳过|不再提示)$/.test((b.textContent || '').trim()));
+      if (btn) { btn.click(); el.dataset.znhHidden = '1'; return; }
+
+      // ② 关不掉就隐藏 + 让点击穿透，绝不 remove
+      el.style.display = 'none';
+      el.dataset.znhHidden = '1';
+      document.querySelectorAll('.MuiBackdrop-root').forEach(b => {
+        b.style.display = 'none';
+        b.style.pointerEvents = 'none';
+      });
+      logx('隐藏阻塞弹窗：' + t.slice(0, 20));
     });
   }
   ['requestFullscreen', 'webkitRequestFullscreen'].forEach(k => {
@@ -248,6 +274,19 @@
     Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
   } catch (e) {}
   setInterval(() => nukeDialogs(running), 800);
+
+  // 白屏看门狗：SPA 崩了（React 容器被清空）就自动重载，避免整批任务陪着一起死
+  let lastReload = 0;
+  setInterval(() => {
+    if (!running) return;
+    const txt = (document.body.innerText || '').trim();
+    const dead = txt.length < 30 && !document.querySelector('video');
+    if (!dead) return;
+    if (Date.now() - lastReload < 60000) return;   // 一分钟内最多救一次
+    lastReload = Date.now();
+    logx('检测到白屏，自动重载页面');
+    setTimeout(() => location.reload(), 500);
+  }, 3000);
 
   // ==================== 3. 通用工具 ====================
   const getVideo = () => {
@@ -372,7 +411,7 @@
   }
 
   // ==================== 4. 完成一个课程（双入口共用） ====================
-  async function finishCourse(courseId, label, tag) {
+  async function finishCourse(courseId, label, tag, exitHash) {
     setStatus(`${tag} 打开 ${label.slice(0, 18)}`);
     location.hash = `#/home/courseDetail/${courseId}`;
     await sleep(1200);
@@ -423,7 +462,10 @@
     if (!done) { log(`${tag} ✗ ${label.slice(0, 16)} 未播完`, 'bad'); return false; }
 
     await sleep(CFG.settleMs);
-    const ok = !!(lastReport && lastReport.includes('"isPlayEnd":1') && lastReport.includes(courseId));
+    // 平台的 isPlayEnd:1 是在**离开课程页**时才补发的，
+    // 所以先切走再判定，否则永远读到空。
+    if (exitHash) { location.hash = exitHash; await sleep(1400); }
+    const ok = ENDED_OK.has(courseId);
     log(`${tag} ${ok ? '✓' : '?'} ${label.slice(0, 16)}`, ok ? 'ok' : 'bad');
     return ok;
   }
@@ -449,9 +491,8 @@
     let ok = 0;
     for (let i = 0; i < todo.length; i++) {
       if (stopFlag) break;
-      if (await finishCourse(todo[i].id, todo[i].name, `[${i + 1}/${todo.length}]`)) ok++;
+      if (await finishCourse(todo[i].id, todo[i].name, `[${i + 1}/${todo.length}]`, LIST_HASH || '#/home/myCourse')) ok++;
       RUN.done = i + 1;
-      if (LIST_HASH) { location.hash = LIST_HASH; await sleep(1200); }
       renderPanel();
     }
     return ok;
@@ -495,10 +536,8 @@
     let ok = 0;
     for (let i = 0; i < todo.length; i++) {
       if (stopFlag) break;
-      if (await finishCourse(todo[i].id, todo[i].name, `[${i + 1}/${todo.length}]`)) ok++;
+      if (await finishCourse(todo[i].id, todo[i].name, `[${i + 1}/${todo.length}]`, '#/home/myCourse')) ok++;
       RUN.done = i + 1;
-      location.hash = '#/home/myCourse';
-      await sleep(1200);
       renderPanel();
     }
     return ok;
@@ -583,11 +622,12 @@
 
       for (let i = 0; i < courses.length; i++) {
         if (stopFlag) break;
-        if (await finishCourse(courses[i].id, courses[i].name, `  [${i + 1}/${courses.length}]`)) ok++;
+        if (await finishCourse(courses[i].id, courses[i].name, `  [${i + 1}/${courses.length}]`,
+                               `#/home/studyDetail/${m.id}`)) ok++;
         RUN.done = i + 1;
-        location.hash = `#/home/studyDetail/${m.id}`;
-        await sleep(1500);
       }
+      location.hash = `#/home/studyDetail/${m.id}`;
+      await sleep(1500);
       renderPanel();
     }
     return ok;

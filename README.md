@@ -129,11 +129,33 @@ Tampermonkey 会自动弹出安装页，点「安装」即可。脚本内置 `@u
 - 因此快刷必须先读到 `duration`，再跳到 `duration - 2`，让播放器自己触发 `isPlayEnd: 1` 的上报
 - 请求头带 `nonce` + `sign` 签名，直接 `fetch` 会返回 `{"code":-4,"message":"请先登录"}`；但**签名不覆盖 body**，理论上可改写 POST 体
 
-### 三个易踩的坑
+### 五个易踩的坑
 
 1. **跳转回弹**：`currentTime` 设完再 `play()`，App 会把位置拉回原处。脚本做了 `readyState ≥ 2` 等待 + 设完校验重试（最多 8 次）
 2. **弹窗拦截点击**：`请始终保持课程窗口最大化` 是个全覆盖 `MuiDialog`，还会反复重建。脚本每 800ms 扫一遍删除
-3. **评分弹窗导致假死**：每节课播完平台会弹「评分 / 提交评分」。它不是屏蔽词，会把页面盖住，导致**后续每一节都找不到 `<video>`，全部超时跳过**（曾表现为 `[2/58] ✗ 无视频/超时` 连挂）。
+3. **白屏（SPA 崩溃）**：最坑的一个。清理弹窗时如果直接 `el.remove()` 掉 `.MuiDialog-root`，就把**React 管理的节点**从 DOM 里摘了，虚拟 DOM 与真实 DOM 失配，React 下次卸载时抛 `NotFoundError: removeChild`，整个页面白屏（面板因为是脚本注入在 React 容器外，反而还活着）。
+
+   正确做法只做两件事，**绝不 remove**：
+
+   ```js
+   // ① 点它自己的按钮，让 React 正常卸载
+   btn?.click();
+   // ② 关不掉就隐藏 + 点击穿透
+   el.style.display = 'none';
+   backdrop.style.pointerEvents = 'none';
+   ```
+
+   另外加了白屏看门狗：运行中若检测到 `body.innerText` 长度 < 30 且没有 `<video>`，自动 `location.reload()` 抢救（一分钟最多一次）。
+
+4. **`isPlayEnd:1` 是离开页面时才补发的**：一开始在课程页里等完 `ended` 就判定成功，结果除了第一节全是 `?`（播完但无回执）。实测这个上报在路由切换时才触发，所以必须**先切走再判定**：
+
+   ```js
+   await finishCourse(id, name, tag, LIST_HASH);   // 内部先 location.hash = exitHash，再查 ENDED_OK
+   ```
+
+   判定也改成累计集合 `ENDED_OK`（按 courseId 命中 `isPlayEnd:1`），不再只看最后一次上报。
+
+5. **评分弹窗导致假死**：每节课播完平台会弹「评分 / 提交评分」。它不是屏蔽词，会把页面盖住，导致**后续每一节都找不到 `<video>`，全部超时跳过**（曾表现为 `[2/58] ✗ 无视频/超时` 连挂）。
 
    处理方式是两层：
    - 已知干扰弹窗白名单加上 `提交评分|课程评分|请评分|评价课程`
