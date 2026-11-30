@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.13.0
+// @version      3.13.2
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -810,6 +810,31 @@
 
   // ==================== 8. 面板 ====================
   let panel, statusEl, logEl, cntEl, modeEl, kindEl, rateEl, batchEl, allEl, etaEl, audibleEl;
+  let launcher = null;
+
+  // 点了 ✕ 之后留个球，随时点回来（原来是直接销毁节点，只能刷新页面）
+  function showLauncher() {
+    if (launcher) { launcher.style.display = 'flex'; return; }
+    launcher = document.createElement('div');
+    launcher.id = 'zna-launcher';
+    launcher.textContent = '知';
+    launcher.title = '打开知鸟自动刷课面板';
+    Object.assign(launcher.style, {
+      position: 'fixed', right: '14px', bottom: '14px', zIndex: 2147483647,
+      width: '34px', height: '34px', borderRadius: '50%',
+      background: 'rgba(226,0,79,.92)', color: '#fff',
+      display: 'flex', alignItems: 'center', justifyContent: 'center',
+      cursor: 'pointer', userSelect: 'none',
+      font: '700 14px -apple-system,Helvetica,Arial,sans-serif',
+      boxShadow: '0 4px 14px rgba(0,0,0,.45)',
+    });
+    launcher.onclick = () => {
+      launcher.style.display = 'none';
+      if (panel) { panel.style.display = ''; renderPanel(); }
+      else buildPanel();
+    };
+    document.body.appendChild(launcher);
+  }
   let liveRate, liveRateVal;
   let btnMain, progWrap, progBar, progTxt, setBox, setToggle, modeTxt;
   let setOpen = true;          // 设置区是否展开
@@ -910,6 +935,7 @@
 
   function buildPanel() {
     if (panel || !document.body) return;
+    if (launcher) launcher.style.display = 'none';
     panel = document.createElement('div');
     panel.id = 'zna-panel';
     panel.innerHTML = `
@@ -1032,7 +1058,7 @@
     // 主按钮：空闲=开始，运行中=停止
     btnMain.onclick = () => { running ? (stopFlag = true, log('正在停止…')) : run(); };
     setToggle.onclick = () => { setOpen = !setOpen; renderPanel(); };
-    panel.querySelector('#zna-x').onclick = () => { panel.remove(); panel = null; };
+    panel.querySelector('#zna-x').onclick = () => { panel.style.display = 'none'; showLauncher(); };
     panel.querySelector('#zna-refetch').onclick = () => location.reload();
 
     modeEl.onclick = e => {
@@ -1052,7 +1078,13 @@
     // 拖拽
     try {
       const pos = JSON.parse(localStorage.getItem('zna.pos') || 'null');
-      if (pos) { panel.style.left = pos.l; panel.style.top = pos.t; }
+      if (pos) {
+        // 夹回视口内：窗口变小/换屏幕后旧坐标可能跑到屏幕外
+        const l = Math.min(Math.max(0, parseFloat(pos.l) || 0), Math.max(0, innerWidth - 270));
+        const t = Math.min(Math.max(0, parseFloat(pos.t) || 0), Math.max(0, innerHeight - 120));
+        panel.style.left = l + 'px';
+        panel.style.top = t + 'px';
+      }
     } catch (e) {}
     (function draggable() {
       const h = panel.querySelector('#zna-drag');
@@ -1085,6 +1117,19 @@
       panel.querySelector('#zna-min').textContent = mini ? '▢' : '─';
       if (!mini) renderPanel();
     };
+
+    // 自愈：万一还是落在可视区外（异常坐标 / 缩放变化），强制归位
+    requestAnimationFrame(() => {
+      const r = panel.getBoundingClientRect();
+      const outside = r.right < 30 || r.bottom < 30 ||
+                      r.left > innerWidth - 30 || r.top > innerHeight - 30 ||
+                      r.width === 0 || r.height === 0;
+      if (outside) {
+        panel.style.left = '10px';
+        panel.style.top = '90px';
+        try { localStorage.removeItem('zna.pos'); } catch (e) {}
+      }
+    });
 
     renderPanel();
     const kk = currentKind();
