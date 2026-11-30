@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.12.0
+// @version      3.13.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -561,7 +561,9 @@
       await v.play().catch(() => {});
     }
 
-    const limit = (fast ? 40 : Math.ceil(d / CFG.rate) + 120) * 1000;
+    // 按 1x 估上限：慢刷倍速只快不慢（输入框 min=1），
+    // 这样中途把倍速调低也不会被误判「未播完」而跳过。
+    const limit = (fast ? 40 : Math.ceil(d) + 180) * 1000;
     const t0 = Date.now();
     let lastTick = 0;
     let done = false;
@@ -808,6 +810,7 @@
 
   // ==================== 8. 面板 ====================
   let panel, statusEl, logEl, cntEl, modeEl, kindEl, rateEl, batchEl, allEl, etaEl, audibleEl;
+  let liveRate, liveRateVal;
   let btnMain, progWrap, progBar, progTxt, setBox, setToggle, modeTxt;
   let setOpen = true;          // 设置区是否展开
 
@@ -823,6 +826,18 @@
   const setStatus = t => { if (statusEl) statusEl.textContent = t; };
 
   const KIND_TXT = { map: '学习地图', class: '培训班', classlist: '培训班列表', mycourse: '我的课程' };
+
+  // 改倍速：立即落到当前 video 上，不等下一轮巡检
+  function setRate(r) {
+    CFG.rate = Math.min(3, Math.max(1, +r || 1));
+    saveCfg();
+    const v = getVideo();
+    if (v && running && CFG.mode === 'slow') {
+      try { v.playbackRate = CFG.rate; } catch (e) {}
+    }
+    if (rateEl) rateEl.value = CFG.rate;
+    renderPanel();
+  }
 
   function renderPanel() {
     if (!panel) return;
@@ -868,6 +883,13 @@
       btnMain.style.borderColor = running ? '#555' : '#e2004f';
     }
 
+    // 运行中的实时倍速（只有慢刷才有意义）
+    if (liveRate) {
+      const show = running && CFG.mode === 'slow';
+      liveRate.style.display = show ? 'flex' : 'none';
+      if (liveRateVal) liveRateVal.textContent = CFG.rate + 'x';   // 始终同步，避免残留旧值
+    }
+
     // 设置区：运行中自动收起
     if (setBox) setBox.style.display = (setOpen && !running) ? '' : 'none';
     if (setToggle) {
@@ -910,6 +932,14 @@
           <div id="zna-progbar" style="height:100%;width:0;background:#e2004f;transition:width .3s"></div>
         </div>
         <div id="zna-progtxt" style="font-size:10px;color:#8b8f96;margin-top:3px"></div>
+      </div>
+
+      <div id="zna-liverate" style="display:none;align-items:center;gap:6px;margin-bottom:6px">
+        <span style="font-size:11px;color:#9aa0a6">倍速</span>
+        <button id="zna-rdown" style="padding:1px 9px;font-size:13px;line-height:1.2">−</button>
+        <b id="zna-rval" style="color:#e0b341;min-width:38px;text-align:center;font-size:12px">1.25x</b>
+        <button id="zna-rup" style="padding:1px 9px;font-size:13px;line-height:1.2">+</button>
+        <span style="font-size:10px;color:#5f6368">实时生效</span>
       </div>
 
       <div id="zna-st" style="font-size:11px;color:#4aa8ff;margin-bottom:7px;min-height:13px"></div>
@@ -964,7 +994,7 @@
       color: '#eee', font: '12px -apple-system,Helvetica,Arial,sans-serif',
       boxShadow: '0 8px 28px rgba(0,0,0,.5)', border: '1px solid #2a2a33',
     });
-    panel.querySelectorAll('#zna-set button').forEach(b => Object.assign(b.style, {
+    panel.querySelectorAll('button:not(#zna-main)').forEach(b => Object.assign(b.style, {
       padding: '5px 8px', borderRadius: '5px', border: '1px solid #3a3a44',
       background: '#26262e', color: '#eee', cursor: 'pointer', fontSize: '11px',
     }));
@@ -979,6 +1009,17 @@
     batchEl = panel.querySelector('#zna-batch');
     allEl = panel.querySelector('#zna-all');
     audibleEl = panel.querySelector('#zna-audible');
+    liveRate = panel.querySelector('#zna-liverate');
+    liveRateVal = panel.querySelector('#zna-rval');
+
+    const RATE_STEPS = [1, 1.25, 1.5, 1.75, 2];
+    const stepRate = dir => {
+      const i = RATE_STEPS.findIndex(r => Math.abs(r - CFG.rate) < 0.01);
+      const idx = i < 0 ? 1 : Math.min(RATE_STEPS.length - 1, Math.max(0, i + dir));
+      setRate(RATE_STEPS[idx]);
+    };
+    panel.querySelector('#zna-rdown').onclick = () => stepRate(-1);
+    panel.querySelector('#zna-rup').onclick = () => stepRate(1);
     etaEl = panel.querySelector('#zna-eta');
     btnMain = panel.querySelector('#zna-main');
     progWrap = panel.querySelector('#zna-progwrap');
@@ -1006,7 +1047,7 @@
       const v = getVideo(); if (v) applyAudible(v);
       renderPanel();
     };
-    rateEl.onchange = e => { CFG.rate = Math.min(3, Math.max(1, +e.target.value || 1)); saveCfg(); renderPanel(); };
+    rateEl.onchange = e => setRate(+e.target.value);
 
     // 拖拽
     try {
