@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.1.0
-// @description  知鸟 zhi-niao.com 自动完成学习任务，双入口（培训班 / 学习地图）× 双模式（快刷 / 慢刷），自动下一节。
+// @version      3.2.0
+// @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
 // @run-at       document-start
@@ -52,6 +52,7 @@
     seekTail: 2,      // 快刷离片尾几秒
     metaTimeout: 30,
     settleMs: 3000,
+    fastPer: 12,      // 快刷每项预计耗时(秒)，实测 10-12s
   };
   try { Object.assign(CFG, JSON.parse(localStorage.getItem('zna.cfg') || '{}')); } catch (e) {}
   const saveCfg = () => { try { localStorage.setItem('zna.cfg', JSON.stringify(CFG)); } catch (e) {} };
@@ -62,11 +63,13 @@
   // ==================== 状态 ====================
   let CLASSES = [];        // 我的培训班（state:1 进行中 / 2 已结束）
   let COURSES = [];        // 某个培训班下的课程
+  let MYCOURSES = [];      // 我的课程（course/myCoursesList.do）
   let MAPS = [];           // 学习地图
   let GATES = [];          // 当前地图的关卡
   let TASKS = [];          // 当前地图的任务（跨关卡累积）
   let LIST_HASH = '';
   let running = false, stopFlag = false, lastReport = null;
+  const RUN = { start: 0, done: 0, total: 0 };
 
   // ==================== 1. 钩 XHR ====================
   (function hookXHR() {
@@ -77,6 +80,7 @@
       let target = null;
       if (url.includes('trainingclass/queryCourse.do')) target = 'courses';
       else if (url.includes('trainingclass/classList.do')) target = 'classes';
+      else if (url.includes('course/myCoursesList.do')) target = 'mycourse';
       else if (url.includes('studymap/queryStudyMapPushStaffList.do')) target = 'maps';
       else if (url.includes('studymap/queryStudymapGateTask.do')) target = 'tasks';
       else if (url.includes('studymap/queryStudymapGate.do')) target = 'gates';
@@ -108,8 +112,19 @@
       }));
       logx('我的培训班', CLASSES.length);
     } else if (kind === 'courses' && Array.isArray(b) && b.length) {
-      COURSES = b.map(c => ({ id: c.courseId, name: c.name, done: !!c.haveLearned }));
+      COURSES = b.map(c => ({
+        id: c.courseId, name: c.name, done: !!c.haveLearned,
+        mins: parseFloat(c.costTime) || 0,
+      }));
       logx('培训班课程', COURSES.length);
+    } else if (kind === 'mycourse' && Array.isArray(b.courseArr)) {
+      MYCOURSES = b.courseArr.map(c => ({
+        id: c.courseId, name: c.courseName || '',
+        mins: parseFloat(c.costTime) || 0,
+        done: c.isCompleted === true || c.isCompleted === '1'
+              || Number(c.learningProgress) >= 100,
+      }));
+      logx('我的课程', MYCOURSES.length);
     } else if (kind === 'maps' && b.list) {
       MAPS = b.list.map(m => ({
         id: m.studymapId, name: m.name,
@@ -157,6 +172,44 @@
   };
   // 全部 / 限额
   const cap = arr => (CFG.all ? arr : arr.slice(0, CFG.batch));
+
+  // ---- 耗时预测 ----
+  const dur = sec => {
+    sec = Math.max(0, Math.round(sec));
+    const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), x = sec % 60;
+    return h ? `${h}小时${m}分` : m ? `${m}分${x ? x + '秒' : ''}` : `${x}秒`;
+  };
+
+  // 当前入口下「这一批要跑什么」
+  function pendingList() {
+    const k = currentKind();
+    if (k === 'map') return TASKS.filter(t => !t.removed && t.type === 1);
+    if (k === 'classlist') return cap(CLASSES.filter(c => +c.state === 1));
+    if (k === 'mycourse') return cap(MYCOURSES.filter(c => !c.done));
+    return cap(COURSES.filter(c => !c.done));
+  }
+
+  function estText() {
+    if (running) {
+      const ela = (Date.now() - RUN.start) / 1000;
+      return `已用 ${dur(ela)} · 完成 ${RUN.done}/${RUN.total || '?'}`;
+    }
+    const list = pendingList();
+    if (!list.length) return '';
+    const n = list.length;
+    const withMins = list.filter(c => isFinite(c.mins) && c.mins > 0);
+    const mins = withMins.reduce((a, c) => a + c.mins, 0);
+
+    let out = `快刷 ≈ ${dur(n * CFG.fastPer)}`;
+    if (withMins.length) {
+      const slow = dur(mins * 60 / CFG.rate);
+      out += ` · 慢刷 ${CFG.rate}x ≈ ${slow}`;
+      if (withMins.length < n) out += ` (仅 ${withMins.length}/${n} 有片长)`;
+    } else {
+      out += ' · 慢刷 片长未知';
+    }
+    return out;
+  }
 
   const mmss = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
@@ -264,7 +317,29 @@
     for (let i = 0; i < todo.length; i++) {
       if (stopFlag) break;
       if (await finishCourse(todo[i].id, todo[i].name, `[${i + 1}/${todo.length}]`)) ok++;
+      RUN.done = i + 1;
       if (LIST_HASH) { location.hash = LIST_HASH; await sleep(1200); }
+      renderPanel();
+    }
+    return ok;
+  }
+
+  // ==================== 5a. 我的课程入口 ====================
+  async function runMyCourse() {
+    if (!MYCOURSES.length) {
+      if (!location.hash.includes('myCourse')) { log('先打开「我的课程」页面', 'bad'); return 0; }
+      await waitFor(() => MYCOURSES.length, 12);
+    }
+    const todo = cap(MYCOURSES.filter(c => !c.done));
+    if (!todo.length) { log('我的课程已全部完成 🎉', 'ok'); return 0; }
+
+    let ok = 0;
+    for (let i = 0; i < todo.length; i++) {
+      if (stopFlag) break;
+      if (await finishCourse(todo[i].id, todo[i].name, `[${i + 1}/${todo.length}]`)) ok++;
+      RUN.done = i + 1;
+      location.hash = '#/home/myCourse';
+      await sleep(1200);
       renderPanel();
     }
     return ok;
@@ -276,7 +351,7 @@
     if (!CLASSES.length) await waitFor(() => CLASSES.length, 12);
     if (!CLASSES.length) { log('没抓到培训班列表，刷新页面重试', 'bad'); return 0; }
 
-    const active = cap(CLASSES.filter(c => +c.state === 1));   // 接口给的是字符串 '1'
+    const active = cap(CLASSES.filter(c => +c.state === 1));   // 接口给的是字符串 '1'   // 接口给的是字符串 '1'
     if (!active.length) { log('没有进行中的培训班', 'ok'); return 0; }
     log(`进行中 ${active.length} 个培训班`);
 
@@ -347,6 +422,7 @@
       for (let i = 0; i < courses.length; i++) {
         if (stopFlag) break;
         if (await finishCourse(courses[i].id, courses[i].name, `  [${i + 1}/${courses.length}]`)) ok++;
+        RUN.done = i + 1;
         location.hash = `#/home/studyDetail/${m.id}`;
         await sleep(1500);
       }
@@ -361,24 +437,36 @@
     if (h.includes('studyMap') || h.includes('studyDetail')) return 'map';
     if (h.includes('myTrainingCourseList') || h.includes('courseDetail')) return 'class';
     if (h.includes('myTrainingClass')) return 'classlist';
+    if (h.includes('myCourse')) return 'mycourse';
     return 'unknown';
   }
 
   async function run() {
     if (running) return;
-    running = true; stopFlag = false;
-    renderPanel();
+
     const kind = currentKind() || detect();
-    const kindName = kind === 'map' ? '学习地图' : kind === 'classlist' ? '培训班列表' : '培训班';
+    const kindName = { map: '学习地图', classlist: '培训班列表', mycourse: '我的课程' }[kind] || '培训班';
+    const est = estText();                       // 必须在 running=true 之前算，否则会走"已用"分支
+
+    running = true; stopFlag = false;
+    RUN.total = pendingList().length;
+    RUN.start = Date.now(); RUN.done = 0;
+    renderPanel();
+
     log(`开始 · ${kindName} · ${CFG.mode === 'fast' ? '快刷' : '慢刷 ' + CFG.rate + 'x'}`);
+    if (est) log(`预计 ${est}`);
+
     try {
       const ok = kind === 'map' ? await runMap()
                : kind === 'classlist' ? await runClassList()
+               : kind === 'mycourse' ? await runMyCourse()
                : await runClass();
-      log(`本批结束 ${ok} 个`, 'ok');
+      const ela = (Date.now() - RUN.start) / 1000;
+      log(`本批结束 ${ok} 个 · 实耗 ${dur(ela)}`, 'ok');
     } catch (e) {
       log(`✗ ${String(e.message || e).slice(0, 60)}`, 'bad');
     }
+
     running = false;
     setStatus('');
     renderPanel();
@@ -389,11 +477,12 @@
     if (h.includes('studyMap') || h.includes('studyDetail')) return 'map';
     if (h.includes('myTrainingCourseList')) return 'class';
     if (h.includes('myTrainingClass')) return 'classlist';
+    if (h.includes('myCourse')) return 'mycourse';
     return null;
   }
 
   // ==================== 8. 面板 ====================
-  let panel, statusEl, logEl, btnRun, btnStop, cntEl, modeEl, kindEl, rateEl, batchEl, allEl;
+  let panel, statusEl, logEl, btnRun, btnStop, cntEl, modeEl, kindEl, rateEl, batchEl, allEl, etaEl;
 
   function log(msg, cls) {
     logx(msg);
@@ -409,10 +498,13 @@
   function renderPanel() {
     if (!panel) return;
     const k = currentKind();
-    if (kindEl) kindEl.textContent =
-      k === 'map' ? '学习地图' : k === 'class' ? '培训班' : k === 'classlist' ? '培训班列表' : '未见入口页';
+    if (kindEl) kindEl.textContent = {
+      map: '学习地图', class: '培训班', classlist: '培训班列表',
+      mycourse: '我的课程',
+    }[k] || '未见入口页';
     const n = k === 'map' ? (TASKS.length || MAPS.length)
             : k === 'classlist' ? CLASSES.length
+            : k === 'mycourse' ? MYCOURSES.length
             : COURSES.length;
     const unit = k === 'map' ? (TASKS.length ? '个任务' : '个地图')
                : k === 'classlist' ? '个培训班'
@@ -420,6 +512,11 @@
     if (cntEl) cntEl.textContent = n
       ? `已载入 ${n} ${unit} · 本批 ${CFG.all ? '全部' : CFG.batch + ' 个'}`
       : '等待数据…';
+    if (etaEl) {
+      const pend = pendingList().length;
+      etaEl.textContent = estText()
+        || (!n ? '' : !pend ? '本批无可处理项' : '暂无片长数据，慢刷耗时无法预估');
+    }
     if (btnRun) { btnRun.textContent = running ? '运行中…' : '开始本批'; btnRun.disabled = running; }
     if (btnStop) btnStop.disabled = !running;
     if (modeEl) modeEl.querySelectorAll('button').forEach(b => {
@@ -444,6 +541,7 @@
       </div>
       <div style="font-size:11px;color:#9aa0a6;margin-bottom:2px">入口 <b id="zna-kind" style="color:#e2004f">…</b></div>
       <div id="zna-cnt" style="font-size:11px;color:#9aa0a6;margin-bottom:4px">等待数据…</div>
+      <div id="zna-eta" style="font-size:11px;color:#e0b341;margin-bottom:3px;min-height:14px"></div>
       <div id="zna-st" style="font-size:11px;color:#4aa8ff;margin-bottom:6px;min-height:14px"></div>
 
       <div style="display:flex;gap:5px;margin-bottom:5px;align-items:center">
@@ -495,6 +593,7 @@
 
     statusEl = panel.querySelector('#zna-st');
     logEl = panel.querySelector('#zna-log');
+    etaEl = panel.querySelector('#zna-eta');
     cntEl = panel.querySelector('#zna-cnt');
     btnRun = panel.querySelector('#zna-run');
     btnStop = panel.querySelector('#zna-stop');
@@ -571,6 +670,7 @@
 
   window.__ZNA__ = {
     get classes() { return CLASSES; },
+    get mycourses() { return MYCOURSES; },
     get courses() { return COURSES; },
     get maps() { return MAPS; },
     get gates() { return GATES; },
