@@ -1,0 +1,533 @@
+// ==UserScript==
+// @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
+// @namespace    local.zhiniao.auto
+// @version      3.0.0
+// @description  知鸟 zhi-niao.com 自动完成学习任务，双入口（培训班 / 学习地图）× 双模式（快刷 / 慢刷），自动下一节。
+// @match        https://www.zhi-niao.com/*
+// @match        https://*.zhi-niao.com/*
+// @run-at       document-start
+// @grant        none
+// @license      MIT
+// ==/UserScript==
+
+/* ------------------------------------------------------------------
+ * 术语 / 数据模型（按知鸟接口定的，别自己造词）
+ *
+ *  培训班   trainingClassId           培训班页面 = #/home/myTrainingCourseList/{classId}
+ *           └ GET trainingclass/queryCourse.do?trainingClassId=…
+ *              → body[]，每条一个 courseId
+ *
+ *  学习地图 studymapId                 列表 = #/home/studyMapList
+ *           └ POST studymap/queryStudyMapPushStaffList.do
+ *              reqStatus=0 未学习 / 1 已学习
+ *              → body.list[]，每条一个 studymapId
+ *           详情 = #/home/studyDetail/{studymapId}
+ *           └ POST studymap/queryStudymapGate.do        → 关卡 gateLevel/gateName/studymapGateId
+ *           └ POST studymap/queryStudymapGateTask.do    → taskList[]
+ *
+ *  任务     resourceId + resourceType   学习地图里每个待学项
+ *           resourceType===1 → 课程，resourceId 就是 courseId，可直接开课程详情
+ *           其它(测试/问卷/作业) → 要真人做，脚本只跳过
+ *
+ *  课件     courseWareId                课程详情里真正的视频
+ *           详情 = #/home/courseDetail/{courseId}
+ *           └ queryStatus.do?courseWareId=…&courseId=…
+ *           └ POST reportLearnProgress.do {courseId, courseWareId, latestTime, isPlayEnd}
+ *              ← 进度只认 latestTime（最后位置），且必须 ≤ 真实时长，否则被丢弃
+ * ------------------------------------------------------------------ */
+
+(function () {
+  'use strict';
+  if (window.__ZNA__) return;
+
+  const CFG = {
+    mode: 'fast',     // fast 快刷 | slow 挂机慢刷
+    rate: 1.25,       // 慢刷倍速
+    batch: 10,        // 每批处理几个（all=false 时生效）
+    all: true,        // 默认全刷
+    seekTail: 2,      // 快刷离片尾几秒
+    metaTimeout: 30,
+    settleMs: 3000,
+  };
+  try { Object.assign(CFG, JSON.parse(localStorage.getItem('zna.cfg') || '{}')); } catch (e) {}
+  const saveCfg = () => { try { localStorage.setItem('zna.cfg', JSON.stringify(CFG)); } catch (e) {} };
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const logx = (...a) => console.log('%c[知鸟自动]', 'color:#e2004f;font-weight:700', ...a);
+
+  // ==================== 状态 ====================
+  let COURSES = [];        // 培训班课程
+  let MAPS = [];           // 学习地图
+  let GATES = [];          // 当前地图的关卡
+  let TASKS = [];          // 当前地图的任务（跨关卡累积）
+  let LIST_HASH = '';
+  let running = false, stopFlag = false, lastReport = null;
+
+  // ==================== 1. 钩 XHR ====================
+  (function hookXHR() {
+    const O = XMLHttpRequest.prototype.open, S = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (m, u) {
+      const url = String(u || '');
+      this.__zurl = url;
+      let target = null;
+      if (url.includes('trainingclass/queryCourse.do')) target = 'classes';
+      else if (url.includes('studymap/queryStudyMapPushStaffList.do')) target = 'maps';
+      else if (url.includes('studymap/queryStudymapGateTask.do')) target = 'tasks';
+      else if (url.includes('studymap/queryStudymapGate.do')) target = 'gates';
+      if (target) {
+        this.addEventListener('readystatechange', () => {
+          if (this.readyState !== 4) return;
+          try {
+            const j = JSON.parse(this.responseText);
+            take(target, j);
+          } catch (e) {}
+        });
+      }
+      return O.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function (body) {
+      if (this.__zurl && this.__zurl.includes('reportLearnProgress') && typeof body === 'string') lastReport = body;
+      return S.apply(this, arguments);
+    };
+  })();
+
+  function take(kind, j) {
+    const b = j && j.body;
+    if (!b) return;
+    if (kind === 'classes' && Array.isArray(b) && b.length) {
+      COURSES = b.map(c => ({ id: c.courseId, name: c.name, done: !!c.haveLearned }));
+      logx('培训班课程', COURSES.length);
+    } else if (kind === 'maps' && b.list) {
+      MAPS = b.list.map(m => ({
+        id: m.studymapId, name: m.name,
+        progress: parseInt(m.progress, 10) || 0,
+        remain: parseInt(m.remain, 10) || 0,
+      }));
+      logx('学习地图', MAPS.length);
+    } else if (kind === 'gates' && Array.isArray(b)) {
+      GATES = b.map(g => ({ id: g.studymapGateId, level: g.gateLevel, name: g.gateName }));
+      logx('关卡', GATES.length);
+    } else if (kind === 'tasks' && b.taskList) {
+      for (const t of b.taskList) {
+        if (!t.resourceId) continue;
+        if (TASKS.some(x => x.id === t.resourceId)) continue;
+        TASKS.push({
+          id: t.resourceId, name: t.taskName || '',
+          type: t.resourceType, removed: t.isRemove === 1,
+        });
+      }
+      logx('任务累计', TASKS.length);
+    }
+    renderPanel();
+  }
+
+  // ==================== 2. 环境补丁 ====================
+  function nukeDialogs() {
+    document.querySelectorAll('.MuiDialog-root,.MuiDialog-container,.MuiBackdrop-root').forEach(el => {
+      if (/窗口最大化|保持最大化|倍速异常|请勿切换|请勿离开/.test(el.textContent || '')) el.remove();
+    });
+  }
+  ['requestFullscreen', 'webkitRequestFullscreen'].forEach(k => {
+    if (HTMLElement.prototype[k]) HTMLElement.prototype[k] = () => Promise.resolve();
+  });
+  try {
+    Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
+    Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
+  } catch (e) {}
+  setInterval(nukeDialogs, 800);
+
+  // ==================== 3. 通用工具 ====================
+  const getVideo = () => {
+    const v = document.querySelector('#course-video_html5_api')
+           || document.querySelector('video.vjs-tech') || document.querySelector('video');
+    return v && v.tagName === 'VIDEO' ? v : null;
+  };
+  // 全部 / 限额
+  const cap = arr => (CFG.all ? arr : arr.slice(0, CFG.batch));
+
+  const mmss = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+  async function waitFor(fn, sec) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < sec * 1000) {
+      if (stopFlag) return null;
+      nukeDialogs();
+      const r = fn();
+      if (r) return r;
+      await sleep(300);
+    }
+    return null;
+  }
+
+  async function waitSeekable(v, sec) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < sec * 1000) {
+      if (stopFlag) return false;
+      if (v.readyState >= 2) return true;
+      await sleep(250);
+    }
+    return v.readyState >= 1;
+  }
+
+  // 跳转会被 App 回弹，设完要校验 + 重试
+  async function seekTo(v, target, tries) {
+    for (let i = 0; i < tries; i++) {
+      if (stopFlag) return false;
+      const el = getVideo() || v;
+      try { el.currentTime = target; } catch (e) {}
+      try { await el.play(); } catch (e) {}
+      await sleep(700);
+      if ((getVideo() || el).currentTime >= target - 5) return true;
+    }
+    return false;
+  }
+
+  // ==================== 4. 完成一个课程（双入口共用） ====================
+  async function finishCourse(courseId, label, tag) {
+    setStatus(`${tag} 打开 ${label.slice(0, 18)}`);
+    location.hash = `#/home/courseDetail/${courseId}`;
+    await sleep(1200);
+
+    const v = await waitFor(() => {
+      const el = getVideo();
+      return el && isFinite(el.duration) && el.duration > 5 ? el : null;
+    }, CFG.metaTimeout);
+
+    if (!v) { log(`${tag} ✗ ${label.slice(0, 16)} 无视频/超时`, 'bad'); return false; }
+
+    const d = v.duration, fast = CFG.mode === 'fast';
+    try { v.muted = true; } catch (e) {}
+    try { v.playbackRate = fast ? 1 : CFG.rate; } catch (e) {}
+
+    if (fast) {
+      await waitSeekable(v, 10);
+      const ok = await seekTo(v, Math.max(1, d - CFG.seekTail), 8);
+      log(`${tag} ${mmss(d)} 跳到 ${mmss((getVideo() || v).currentTime)}${ok ? '' : ' ⚠回弹'}`);
+    } else {
+      log(`${tag} ${mmss(d)} @${CFG.rate}x 约需 ${Math.ceil(d / CFG.rate / 60)} 分`);
+      await v.play().catch(() => {});
+    }
+
+    const limit = (fast ? 40 : Math.ceil(d / CFG.rate) + 120) * 1000;
+    const t0 = Date.now();
+    let lastTick = 0;
+    let done = false;
+    while (Date.now() - t0 < limit) {
+      if (stopFlag) return false;
+      nukeDialogs();
+      const el = getVideo();
+      if (!el) break;
+      if (el.ended || (isFinite(el.duration) && el.currentTime >= el.duration - 0.3)) { done = true; break; }
+      if (el.paused) el.play().catch(() => {});
+      if (!fast && Math.abs(el.playbackRate - CFG.rate) > 0.05) el.playbackRate = CFG.rate;
+      if (!fast && Date.now() - lastTick > 10000) {
+        lastTick = Date.now();
+        setStatus(`${tag} ${mmss(el.currentTime)} / ${mmss(el.duration)} · ${CFG.rate}x`);
+      }
+      await sleep(500);
+    }
+    if (!done) { log(`${tag} ✗ ${label.slice(0, 16)} 未播完`, 'bad'); return false; }
+
+    await sleep(CFG.settleMs);
+    const ok = !!(lastReport && lastReport.includes('"isPlayEnd":1') && lastReport.includes(courseId));
+    log(`${tag} ${ok ? '✓' : '?'} ${label.slice(0, 16)}`, ok ? 'ok' : 'bad');
+    return ok;
+  }
+
+  // ==================== 5. 培训班入口 ====================
+  async function runClass() {
+    if (!COURSES.length) {
+      if (!location.hash.includes('myTrainingCourseList')) {
+        log('先去培训班的课程列表页', 'bad');
+        return 0;
+      }
+      await waitFor(() => COURSES.length, 10);
+    }
+    LIST_HASH = location.hash.includes('myTrainingCourseList') ? location.hash : LIST_HASH;
+    const todo = cap(COURSES.filter(c => !c.done));
+    if (!todo.length) { log('培训班已全部完成 🎉', 'ok'); return 0; }
+
+    let ok = 0;
+    for (let i = 0; i < todo.length; i++) {
+      if (stopFlag) break;
+      if (await finishCourse(todo[i].id, todo[i].name, `[${i + 1}/${todo.length}]`)) ok++;
+      if (LIST_HASH) { location.hash = LIST_HASH; await sleep(1200); }
+      renderPanel();
+    }
+    return ok;
+  }
+
+  // ==================== 6. 学习地图入口 ====================
+  // 地图详情页里，关卡的点开才会请求 taskList，所以要逐关点一遍
+  async function collectTasks() {
+    TASKS = [];
+    await sleep(1500);
+    for (const g of GATES) {
+      if (stopFlag) break;
+      const done = await waitFor(() => {
+        // 详情页上的标签是「第 N 关」，gateName 只在展开后出现，所以两种都试
+        const want = [g.name, `第 ${g.level} 关`, `第${g.level}关`, `${g.level}`];
+        const el = [...document.querySelectorAll('div,span,p,h1,h2,h3,li')].find(e =>
+          e.children.length === 0 && want.includes((e.textContent || '').trim()));
+        if (!el) return null;
+        el.click();
+        return true;
+      }, 6);
+      if (!done) continue;
+      await sleep(2200);
+    }
+    return TASKS;
+  }
+
+  async function runMap() {
+    if (!MAPS.length) {
+      location.hash = '#/home/studyMapList';
+      await sleep(2500);
+      MAPS = [];
+      await waitFor(() => MAPS.length, 12);
+    }
+    // 只挑有剩余量的地图；remain 为负 = 已过期
+    const todoMaps = cap(MAPS.filter(m => m.remain > 0 || m.progress < 100));
+    if (!todoMaps.length) { log('没有进行中的学习地图', 'ok'); return 0; }
+
+    let ok = 0;
+    for (const m of todoMaps) {
+      if (stopFlag) break;
+      log(`地图 ${m.name.slice(0, 20)} (${m.progress}%)`);
+      GATES = []; TASKS = [];
+      location.hash = `#/home/studyDetail/${m.id}`;
+      await sleep(2500);
+      await waitFor(() => GATES.length, 12);
+      if (!GATES.length) { log('  拿不到关卡，跳过', 'bad'); continue; }
+
+      await collectTasks();
+      const courses = cap(TASKS.filter(t => !t.removed && t.type === 1));
+      const others = TASKS.filter(t => t.type !== 1);
+      log(`  任务 ${TASKS.length} 个：课程 ${courses.length}，其它 ${others.length}（测试/问卷需真人做）`);
+
+      for (let i = 0; i < courses.length; i++) {
+        if (stopFlag) break;
+        if (await finishCourse(courses[i].id, courses[i].name, `  [${i + 1}/${courses.length}]`)) ok++;
+        location.hash = `#/home/studyDetail/${m.id}`;
+        await sleep(1500);
+      }
+      renderPanel();
+    }
+    return ok;
+  }
+
+  // ==================== 7. 入口调度 ====================
+  function detect() {
+    const h = location.hash;
+    if (h.includes('studyMap') || h.includes('studyDetail')) return 'map';
+    if (h.includes('myTrainingCourseList') || h.includes('courseDetail')) return 'class';
+    return 'unknown';
+  }
+
+  async function run() {
+    if (running) return;
+    running = true; stopFlag = false;
+    renderPanel();
+    const kind = currentKind() || detect();
+    log(`开始 · ${kind === 'map' ? '学习地图' : '培训班'} · ${CFG.mode === 'fast' ? '快刷' : '慢刷 ' + CFG.rate + 'x'}`);
+    try {
+      const ok = kind === 'map' ? await runMap() : await runClass();
+      log(`本批结束 ${ok} 个`, 'ok');
+    } catch (e) {
+      log(`✗ ${String(e.message || e).slice(0, 60)}`, 'bad');
+    }
+    running = false;
+    setStatus('');
+    renderPanel();
+  }
+
+  function currentKind() {
+    const h = location.hash;
+    if (h.includes('studyMap') || h.includes('studyDetail')) return 'map';
+    if (h.includes('myTrainingCourseList')) return 'class';
+    return null;
+  }
+
+  // ==================== 8. 面板 ====================
+  let panel, statusEl, logEl, btnRun, btnStop, cntEl, modeEl, kindEl, rateEl, batchEl, allEl;
+
+  function log(msg, cls) {
+    logx(msg);
+    if (!logEl) return;
+    const d = document.createElement('div');
+    d.textContent = msg;
+    d.style.cssText = `padding:1px 0;color:${{ ok: '#4ade80', bad: '#f87171' }[cls] || '#9aa0a6'}`;
+    logEl.prepend(d);
+    while (logEl.children.length > 8) logEl.lastChild.remove();
+  }
+  const setStatus = t => { if (statusEl) statusEl.textContent = t; };
+
+  function renderPanel() {
+    if (!panel) return;
+    const k = currentKind();
+    if (kindEl) kindEl.textContent = k === 'map' ? '学习地图' : k === 'class' ? '培训班' : '未见入口页';
+    const n = k === 'map' ? (TASKS.length || MAPS.length) : COURSES.length;
+    const unit = k === 'map' ? (TASKS.length ? '个任务' : '个地图') : '个课程';
+    if (cntEl) cntEl.textContent = n
+      ? `已载入 ${n} ${unit} · 本批 ${CFG.all ? '全部' : CFG.batch + ' 个'}`
+      : '等待数据…';
+    if (btnRun) { btnRun.textContent = running ? '运行中…' : '开始本批'; btnRun.disabled = running; }
+    if (btnStop) btnStop.disabled = !running;
+    if (modeEl) modeEl.querySelectorAll('button').forEach(b => {
+      const on = b.dataset.m === CFG.mode;
+      b.style.background = on ? '#e2004f' : '#26262e';
+      b.style.borderColor = on ? '#e2004f' : '#3a3a44';
+    });
+    if (rateEl) { rateEl.disabled = CFG.mode === 'fast'; rateEl.style.opacity = CFG.mode === 'fast' ? .45 : 1; }
+    if (batchEl) { batchEl.disabled = CFG.all; batchEl.style.opacity = CFG.all ? .4 : 1; }
+    if (allEl) allEl.checked = CFG.all;
+  }
+
+  function buildPanel() {
+    if (panel || !document.body) return;
+    panel = document.createElement('div');
+    panel.id = 'zna-panel';
+    panel.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <b id="zna-drag" style="color:#e2004f;cursor:move;flex:1">知鸟自动刷课 ⠿</b>
+        <span id="zna-min" style="cursor:pointer;color:#888;padding:0 5px">─</span>
+        <span id="zna-x" style="cursor:pointer;color:#888;padding:0 4px">✕</span>
+      </div>
+      <div style="font-size:11px;color:#9aa0a6;margin-bottom:2px">入口 <b id="zna-kind" style="color:#e2004f">…</b></div>
+      <div id="zna-cnt" style="font-size:11px;color:#9aa0a6;margin-bottom:4px">等待数据…</div>
+      <div id="zna-st" style="font-size:11px;color:#4aa8ff;margin-bottom:6px;min-height:14px"></div>
+
+      <div style="display:flex;gap:5px;margin-bottom:5px;align-items:center">
+        <span style="font-size:11px;color:#9aa0a6;width:28px">模式</span>
+        <span id="zna-mode" style="display:flex;gap:4px;flex:1">
+          <button data-m="fast" style="flex:1">快刷</button>
+          <button data-m="slow" style="flex:1">慢刷</button>
+        </span>
+      </div>
+
+      <div style="display:flex;gap:5px;margin-bottom:5px;align-items:center">
+        <span style="font-size:11px;color:#9aa0a6;width:28px">每批</span>
+        <input id="zna-batch" type="number" min="1" max="999" value="${CFG.batch}"
+          style="width:44px;background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:2px 4px;font-size:11px">
+        <span style="font-size:11px;color:#9aa0a6">个</span>
+        <label id="zna-allwrap" style="display:flex;align-items:center;gap:3px;font-size:11px;
+          color:#eee;cursor:pointer;margin-left:auto;border:1px solid #3a3a44;border-radius:5px;padding:2px 7px">
+          <input id="zna-all" type="checkbox" style="margin:0;accent-color:#e2004f" ${CFG.all ? 'checked' : ''}> 全部
+        </label>
+      </div>
+
+      <div style="display:flex;gap:5px;margin-bottom:6px;align-items:center">
+        <span style="font-size:11px;color:#9aa0a6;width:28px">倍速</span>
+        <input id="zna-rate" type="number" min="1" max="2" step="0.25" value="${CFG.rate}"
+          style="width:44px;background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:2px 4px;font-size:11px">
+        <span style="font-size:11px;color:#9aa0a6">x（慢刷用）</span>
+      </div>
+
+      <div style="display:flex;gap:5px;margin-bottom:6px">
+        <button id="zna-run" style="flex:2">开始本批</button>
+        <button id="zna-stop" style="flex:1" disabled>停止</button>
+      </div>
+      <button id="zna-refetch" style="width:100%;margin-bottom:6px">刷新页面重载数据</button>
+
+      <div id="zna-log" style="font-size:11px;line-height:1.5;max-height:130px;overflow:auto;
+           border-top:1px solid #2a2a33;padding-top:5px"></div>`;
+
+    Object.assign(panel.style, {
+      position: 'fixed', top: '90px', left: '10px', zIndex: 2147483647, width: '258px',
+      padding: '10px 12px', borderRadius: '10px', background: 'rgba(18,18,22,.95)',
+      color: '#eee', font: '12px -apple-system,Helvetica,Arial,sans-serif',
+      boxShadow: '0 8px 28px rgba(0,0,0,.5)', border: '1px solid #2a2a33',
+    });
+    panel.querySelectorAll('button').forEach(b => Object.assign(b.style, {
+      padding: '5px 8px', borderRadius: '5px', border: '1px solid #3a3a44',
+      background: '#26262e', color: '#eee', cursor: 'pointer', fontSize: '11px',
+    }));
+    document.body.appendChild(panel);
+
+    statusEl = panel.querySelector('#zna-st');
+    logEl = panel.querySelector('#zna-log');
+    cntEl = panel.querySelector('#zna-cnt');
+    btnRun = panel.querySelector('#zna-run');
+    btnStop = panel.querySelector('#zna-stop');
+    modeEl = panel.querySelector('#zna-mode');
+    kindEl = panel.querySelector('#zna-kind');
+    rateEl = panel.querySelector('#zna-rate');
+    batchEl = panel.querySelector('#zna-batch');
+    allEl = panel.querySelector('#zna-all');
+
+    // ---- 拖拽（免得挡住页面上的「已学习」等标签）----
+    try {
+      const pos = JSON.parse(localStorage.getItem('zna.pos') || 'null');
+      if (pos) { panel.style.left = pos.l; panel.style.top = pos.t; }
+    } catch (e) {}
+    (function makeDraggable() {
+      const handle = panel.querySelector('#zna-drag');
+      let sx = 0, sy = 0, ox = 0, oy = 0, dragging = false;
+      handle.addEventListener('mousedown', e => {
+        dragging = true;
+        const r = panel.getBoundingClientRect();
+        sx = e.clientX; sy = e.clientY; ox = r.left; oy = r.top;
+        panel.style.left = r.left + 'px'; panel.style.top = r.top + 'px';
+        e.preventDefault();
+      });
+      document.addEventListener('mousemove', e => {
+        if (!dragging) return;
+        panel.style.left = Math.max(0, ox + e.clientX - sx) + 'px';
+        panel.style.top = Math.max(0, oy + e.clientY - sy) + 'px';
+      });
+      document.addEventListener('mouseup', () => {
+        if (!dragging) return;
+        dragging = false;
+        try {
+          localStorage.setItem('zna.pos', JSON.stringify({
+            l: panel.style.left, t: panel.style.top,
+          }));
+        } catch (e) {}
+      });
+    })();
+
+    // ---- 折叠 ----
+    let mini = false;
+    panel.querySelector('#zna-min').onclick = () => {
+      mini = !mini;
+      [...panel.children].forEach((c, i) => { if (i > 0) c.style.display = mini ? 'none' : ''; });
+      panel.style.width = mini ? '150px' : '258px';
+      panel.querySelector('#zna-min').textContent = mini ? '▢' : '─';
+    };
+
+    btnRun.onclick = () => run();
+    btnStop.onclick = () => { stopFlag = true; log('正在停止…'); };
+    panel.querySelector('#zna-x').onclick = () => { panel.remove(); panel = null; };
+    panel.querySelector('#zna-refetch').onclick = () => location.reload();
+
+    modeEl.onclick = e => {
+      const m = e.target.closest('button')?.dataset.m;
+      if (!m) return;
+      CFG.mode = m; saveCfg(); renderPanel();
+      log(`模式：${m === 'fast' ? '快刷' : '慢刷'}`);
+    };
+    batchEl.onchange = e => { CFG.batch = Math.max(1, +e.target.value || 1); saveCfg(); renderPanel(); };
+    allEl.onchange = () => { CFG.all = allEl.checked; saveCfg(); renderPanel(); };
+    rateEl.onchange = e => { CFG.rate = Math.min(3, Math.max(1, +e.target.value || 1)); saveCfg(); renderPanel(); };
+
+    renderPanel();
+    log(`入口：${currentKind() === 'map' ? '学习地图' : currentKind() === 'class' ? '培训班' : '请打开培训班或学习地图页面'}`);
+  }
+
+  // ==================== 启动 ====================
+  if (document.body) buildPanel();
+  else document.addEventListener('DOMContentLoaded', buildPanel, { once: true });
+  window.addEventListener('hashchange', () => { renderPanel(); });
+
+  window.__ZNA__ = {
+    get courses() { return COURSES; },
+    get maps() { return MAPS; },
+    get gates() { return GATES; },
+    get tasks() { return TASKS; },
+    get lastReport() { return lastReport; },
+    get running() { return running; },
+    run, stop: () => { stopFlag = true; },
+    setMode: m => { CFG.mode = m; saveCfg(); renderPanel(); },
+    cfg: CFG,
+  };
+})();

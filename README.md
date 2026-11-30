@@ -1,0 +1,119 @@
+# 知鸟自动刷课 (ZhiNiao Auto)
+
+一个 Tampermonkey / Violentmonkey 用户脚本，用于自动化完成 **知鸟（zhi-niao.com）** 学习平台的学习任务。
+
+支持两类入口 × 两种模式，默认**全部刷完**。
+
+```
+                 快刷 (fast)              慢刷 (slow)
+培训班       跳片尾 → 秒过            后台正常播放
+学习地图     跳片尾 → 秒过            后台正常播放
+```
+
+---
+
+## 功能
+
+- **双入口**
+  - **培训班**：`#/home/myTrainingCourseList/{classId}`
+  - **学习地图**：`#/home/studyMapList` → `#/home/studyDetail/{studymapId}`
+- **双模式**
+  - **快刷**：把 `currentTime` 直接设到片尾前 2 秒，播完即上报，约 10 秒/节
+  - **慢刷**：静音正常播放（可调 1.0–2.0x），挂到后台也能继续，时间戳自然
+- **自动下一节**：一节播完自动跳下一节 / 下一个地图任务
+- **默认全刷**，也可勾掉「全部」按批限量
+- 自动处理平台的干扰弹窗（`请始终保持课程窗口最大化`、`播放倍速异常` 等）
+- 劫持 `document.hidden` / `visibilityState`，切标签页不会被判离开
+- 拦截强制全屏 API
+- 面板可拖拽、可折叠，位置记忆
+
+---
+
+## 安装
+
+1. 浏览器安装 [Tampermonkey](https://www.tampermonkey.net/)（Edge / Chrome / Firefox 均可）
+2. 新建脚本，把 `zhiniao-auto.user.js` 全部内容粘贴进去，保存
+3. 打开培训班或学习地图页面，左上角出现控制面板
+
+不想装管理器的话，也可以 `F12` → Console 直接粘贴运行（需刷新一次页面让 XHR 钩子生效）。
+
+---
+
+## 使用
+
+面板从上到下：
+
+| 元素 | 说明 |
+|---|---|
+| 入口 | 自动识别的当前页面类型 |
+| 已载入 N 个 · 本批 全部 | 数据是否抓到；本批上限 |
+| 快刷 / 慢刷 | 模式切换 |
+| 每批 [10] 个 ☑ 全部 | 默认勾选「全部」；取消后才按数字限量 |
+| 倍速 [1.25] x | 仅慢刷生效 |
+| 开始本批 / 停止 | 停止会在当前这一节播完后生效 |
+| 刷新页面重载数据 | 计数条一直显示「等待数据…」时点这个 |
+
+配置存在 `localStorage`（`zna.cfg` / `zna.pos`），刷新不丢。
+
+---
+
+## 工作原理
+
+> 仅用于说明实现思路。所有请求都由页面自身发出并携带平台签名，脚本不伪造任何 token。
+
+### 数据层级
+
+```
+培训班   trainingClassId
+         └ GET  trainingclass/queryCourse.do?trainingClassId=…
+                → body[]，每条一个 courseId
+
+学习地图 studymapId
+         └ POST studymap/queryStudyMapPushStaffList.do
+                reqStatus=0 未学习 / 1 已学习
+                → body.list[]，每条一个 studymapId
+         └ POST studymap/queryStudymapGate.do       → 关卡
+         └ POST studymap/queryStudymapGateTask.do   → taskList[]
+                resourceType === 1 → 课程，resourceId 即 courseId
+
+课件     courseWareId
+         └ GET  course/play/queryStatus.do?courseWareId=…&courseId=…
+         └ POST course/progress/reportLearnProgress.do
+                { courseId, courseWareId, latestTime, isPlayEnd }
+```
+
+### 关键结论
+
+- 进度接口只认 `latestTime`（**最后播放位置**），不校验累计观看时长
+- 但 `latestTime` 必须 ≤ 真实时长，乱填会被服务端**静默丢弃**（返回 `success:1` 但不算完成）
+- 因此快刷必须先读到 `duration`，再跳到 `duration - 2`，让播放器自己触发 `isPlayEnd: 1` 的上报
+- 请求头带 `nonce` + `sign` 签名，直接 `fetch` 会返回 `{"code":-4,"message":"请先登录"}`；但**签名不覆盖 body**，理论上可改写 POST 体
+
+### 两个易踩的坑
+
+1. **跳转回弹**：`currentTime` 设完再 `play()`，App 会把位置拉回原处。脚本做了 `readyState ≥ 2` 等待 + 设完校验重试（最多 8 次）
+2. **弹窗拦截点击**：`请始终保持课程窗口最大化` 是个全覆盖 `MuiDialog`，还会反复重建。脚本每 800ms 扫一遍删除
+
+---
+
+## 已知限制
+
+- 学习地图里的**测试 / 问卷 / 作业**（`resourceType !== 1`）一律跳过 —— 这些需要真人作答
+- 若某节课没有视频（纯图文/音频），脚本会超时并跳过
+- 快刷的时间戳痕迹很明显：多节课程的完成间隔只有十几秒，后台一对比 `costTime` 就会露
+- 慢刷总耗时 = 全部时长 ÷ 倍速，几百小时的任务量请自行评估
+
+---
+
+## 风险提示 / Disclaimer
+
+- 本脚本仅用于**个人学习辅助**，请自行确认是否违反你所在组织的规定与平台服务条款
+- 自动化完成强制培训可能违反合规要求，产生的后果由使用者自行承担
+- 平台可能随时更新接口或增加检测（如判定 `currentTime` 跳变、鼠标行为分析），脚本不保证长期可用
+- 作者不对使用本脚本造成的任何损失负责
+
+---
+
+## License
+
+MIT
