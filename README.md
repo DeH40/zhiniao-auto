@@ -148,7 +148,7 @@ Tampermonkey 会自动弹出安装页，点「安装」即可。脚本内置 `@u
 |---|---|---|
 | `studymap/queryStudymapGateTask.do` | `taskList[]` | 固定 24 个字段，逐个查过：`cornerMarkInfo` `coursewareType` `endTime` `isAppAnonymous` `isObligatory` `isRemove` `isSceneDialog` `pointScore` `points` `questionHasSubmitted` `questionSubmitTimes` `resourceId` `resourceImage` `resourceParentId` `resourceParentName` `resourceStatus` `resourceType` `sortNo` `sourceType` `specialBonusRatio` `status` `studyMapMode` `studymapGateTaskId` `taskName` —— **无任何 time/duration/cost 字段** |
 | `studymap/queryStudymapGate.do` | 关卡 | 有 `taskNum` / `finishTaskNum`（数量），无时长 |
-| `course/queryCourseDetail.do` | `costTime` | 实测 N744018 / N986111 / N1444502 全为 **`null`** |
+| `course/queryCourseDetail.do` | `costTime` | 实测 3 门视频课全为 **`null`** |
 | `course/queryCourseBaseInfo.do` | `coursePeriod` | `null` |
 | `course/play/queryStatus.do` | `maxPlayTime` | 有值（8 / 270 / 4331），但**不是总时长** —— 培训班那门课实际 1862s，这里只有 30。它更像"历史最大播放位置" |
 
