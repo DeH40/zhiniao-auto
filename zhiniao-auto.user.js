@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      4.0.1
+// @version      4.1.1
 // @description  知鸟 zhi-niao.com 自动完成学习任务（培训班/我的课程/学习地图）+ V4 AI 答题助手（考试只给建议，绝不代替交卷）。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -375,6 +375,30 @@
     }
   }
   setInterval(() => nukeDialogs(running), 800);
+
+  // 考试页会全局禁用粘贴/右键/选中（copyPasteEnabled: 0），连我们面板里的输入框都中招。
+  // 脚本在 document-start 注册，捕获阶段比应用层监听更早，抢先吞掉事件即可。
+  (function shieldOurUI() {
+    const OURS = '#zna-panel, #zna-ai-card, #zna-launcher';
+    const mine = t => !!(t && t.closest && t.closest(OURS));
+    ['paste', 'copy', 'cut', 'contextmenu', 'selectstart', 'dragstart'].forEach(type => {
+      const h = e => {
+        if (!mine(e.target)) return;
+        e.stopImmediatePropagation();       // 不让页面层再拦（含 preventDefault）
+      };
+      window.addEventListener(type, h, true);
+      document.addEventListener(type, h, true);
+    });
+    // Ctrl+V 有时被 keydown 拦，只放行我们自己的输入框
+    ['keydown', 'keypress'].forEach(type => {
+      const h = e => {
+        if (!mine(e.target)) return;
+        if ((e.ctrlKey || e.metaKey) && /^[vVcCxXaA]$/.test(e.key)) e.stopImmediatePropagation();
+      };
+      window.addEventListener(type, h, true);
+      document.addEventListener(type, h, true);
+    });
+  })();
 
   // 播放看门狗：只要在跑，视频被暂停就拉起来（不管走到哪一步、有没有弹窗）
   let resumeCount = 0, lastResumeLog = 0;
@@ -990,6 +1014,27 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     return ans;
   }
 
+  // 题型文案在 bundle 里只有这三种（单/多选/判断），用文本匹配而不是哈希类名
+  const TYPE_RE = /^(單選題|多选题|多選題|單選|多选|判断題|判斷題|判断题|填空題|填空|簡答題|简答)$/;
+  function detectType(box) {
+    const scope = box || document.body;
+    const el = [...scope.querySelectorAll('div,span,label')].find(e =>
+      e.children.length === 0 && TYPE_RE.test((e.textContent || '').trim()));
+    return el ? el.textContent.trim() : '';
+  }
+  const isMulti = t => /多選|多选|复选|複選/.test(t || '');
+
+  // 选项是否已选中：平台给选中的序号 span 换底色（实测 rgb(24,144,255)），未选中是透明
+  function optionSelected(noEl) {
+    try {
+      const bg = getComputedStyle(noEl).backgroundColor;
+      const on = bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent';
+      if (on) return true;
+      // 兜底：选中会多挂一个类
+      return (noEl.className || '').toString().trim().split(/\s+/).length > 2;
+    } catch (e) { return false; }
+  }
+
   // 读当前题目（选择器来自 M1 侦察，容器 id 即 questionId）
   function readExamQuestion() {
     const box = document.querySelector('.exam_question_box');
@@ -998,18 +1043,20 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     const qid = holder ? holder.id : '';
     const stemEl = box.querySelector('.index-module__container--3OYVI');
     const stem = stemEl ? stemEl.textContent.trim() : '';
-    const nos = [...box.querySelectorAll('.single_ption_no')];
+    const nos = [...box.querySelectorAll('.single_ption_no')];   // 三种题型共用这个类
     const opts = nos.map(n => {
       const t = n.parentElement.querySelector('.jss572') || n.parentElement.querySelector('div');
       return {
         key: n.textContent.trim(),
         text: t ? t.textContent.trim() : '',
         row: n.parentElement.parentElement,
+        noEl: n,
+        selected: optionSelected(n),
       };
     }).filter(o => o.text);
     if (!qid || !stem || !opts.length) return null;
-    const typeEl = document.querySelector('.jss289');
-    return { qid, stem, opts, type: typeEl ? typeEl.textContent.trim() : '' };
+    const type = detectType(box) || '選擇題';
+    return { qid, stem, opts, type, multi: isMulti(type) };
   }
 
   // 反作弊体检：无人监考才给建议
@@ -1096,7 +1143,7 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
         <b style="color:#4aa8ff">AI 答题建议 ⠿</b>
         <span id="zna-ai-x" style="cursor:pointer;color:#888;padding:0 2px">✕</span>
       </div>
-      <div style="font-size:11px;color:#9aa0a6;margin-bottom:4px">${q.type || '选择题'} · ${q.opts.length} 个选项</div>
+      <div style="font-size:11px;color:#9aa0a6;margin-bottom:4px">${q.type || '選擇題'} · ${q.opts.length} 个选项${q.multi ? ' · 已选 ' + q.opts.filter(o => o.selected).length + ' 项' : ''}</div>
       <div style="font-size:12px;color:#ddd;line-height:1.45;max-height:52px;overflow:auto;margin-bottom:6px">${q.stem.slice(0, 90)}</div>
       ${state === 'loading' ? '<div style="color:#e0b341">查询中…</div>' : ''}
       ${state === 'error' ? `<div style="color:#f87171">${(err || '').slice(0, 90)}</div>` : ''}
@@ -1107,7 +1154,7 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
         </div>
         <div style="font-size:11px;color:#9aa0a6;line-height:1.4;margin-bottom:7px">${advice.why || '（无解析）'}</div>
         <button id="zna-ai-fill" style="width:100%;padding:6px 0;border-radius:6px;border:1px solid #3a3a44;
-          background:#26262e;color:#eee;cursor:pointer;font-size:12px">填入 ${advice.keys}（不提交）</button>
+          background:#26262e;color:#eee;cursor:pointer;font-size:12px">${q.multi ? '补选' : '填入'} ${advice.keys}（不提交）</button>
       ` : ''}
       <div style="font-size:10px;color:#5f6368;margin-top:6px">仅建议 · 交卷请自行确认</div>`;
 
@@ -1117,12 +1164,28 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
       d.querySelector('#zna-ai-fill').onclick = () => {
         const cur = readExamQuestion();
         if (!cur || cur.qid !== q.qid) { renderAdvice(q, 'error', null, '题目已切换，请重新查询'); return; }
+
+        const want = advice.idxs.map(i => cur.opts[i - 1]).filter(Boolean);
         const picked = [];
-        advice.idxs.forEach(i => {
-          const t = cur.opts[i - 1];
+
+        if (!cur.multi) {
+          // 单选/判断：点目标项，平台会自动取消其它项
+          const t = want[0];
           if (t && t.row) { t.row.click(); picked.push(t.key); }
-        });
-        log(`已填入 ${picked.join('')}（未提交）`, 'ok');
+        } else {
+          // 多选：只补选没选的，绝不撤销用户已选的（避免手滑反选）
+          want.forEach(t => {
+            if (!t.row) return;
+            const noEl = t.noEl;
+            if (!optionSelected(noEl)) { t.row.click(); picked.push(t.key); }
+          });
+        }
+
+        if (!picked.length) {
+          log('目标项已处于选中状态，无需操作', 'ok');
+        } else {
+          log(`已${cur.multi ? '补选' : '填入'} ${picked.join('')}（未提交）`, 'ok');
+        }
       };
     }
   }
@@ -1209,7 +1272,7 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     document.body.appendChild(launcher);
   }
   let liveRate, liveRateVal;
-  let llmUrlEl, llmKeyEl, llmModelEl, llmTestBtn, llmStEl;
+  let llmUrlEl, llmKeyEl, llmModelEl, llmTestBtn, llmStEl, llmPasteBtn;
   let btnMain, progWrap, progBar, progTxt, setBox, setToggle, modeTxt;
   let setOpen = true;          // 设置区是否展开
 
@@ -1406,8 +1469,11 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
           <div style="font-size:11px;color:#9aa0a6;margin-bottom:4px">AI 答题 · 仅考试给建议</div>
           <input id="zna-llm-url" placeholder="接口地址" style="width:100%;box-sizing:border-box;margin-bottom:4px;
             background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:3px 5px;font-size:11px">
-          <input id="zna-llm-key" type="password" placeholder="API Key（存本机）" style="width:100%;box-sizing:border-box;margin-bottom:4px;
-            background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:3px 5px;font-size:11px">
+          <div style="display:flex;gap:4px;margin-bottom:4px">
+            <input id="zna-llm-key" type="password" placeholder="API Key（存本机）" style="flex:1;min-width:0;box-sizing:border-box;
+              background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:3px 5px;font-size:11px">
+            <button id="zna-llm-paste" title="从系统剪贴板读取（粘贴被禁用时的后路）" style="flex:0 0 auto;padding:3px 7px">读剪贴板</button>
+          </div>
           <input id="zna-llm-model" placeholder="模型名" style="width:100%;box-sizing:border-box;margin-bottom:4px;
             background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:3px 5px;font-size:11px">
           <button id="zna-llm-test" style="width:100%">测试连接</button>
@@ -1445,10 +1511,28 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     llmKeyEl = panel.querySelector('#zna-llm-key');
     llmModelEl = panel.querySelector('#zna-llm-model');
     llmTestBtn = panel.querySelector('#zna-llm-test');
+    llmPasteBtn = panel.querySelector('#zna-llm-paste');
     llmStEl = panel.querySelector('#zna-llm-st');
     llmUrlEl.value = LLM.baseURL;
     llmKeyEl.value = LLM.apiKey ? '••••••••' : '';
     llmModelEl.value = LLM.model;
+    // 粘贴被禁用时的后路：直接读系统剪贴板
+    llmPasteBtn.onclick = async () => {
+      try {
+        const nav = W.navigator;
+        const txt = ((await nav.clipboard.readText()) || '').trim();
+        if (!txt) { llmStEl.textContent = '剪贴板是空的'; llmStEl.style.color = '#e0b341'; return; }
+        LLM.apiKey = txt;
+        saveLLM();
+        llmKeyEl.value = '••••••••';
+        llmStEl.textContent = `已从剪贴板导入 Key（${txt.length} 字符）`;
+        llmStEl.style.color = '#4ade80';
+      } catch (e) {
+        llmStEl.textContent = '读取被拒绝：请换到非考试页填 Key';
+        llmStEl.style.color = '#f87171';
+      }
+    };
+
     llmUrlEl.onchange = () => { LLM.baseURL = llmUrlEl.value.trim() || LLM.baseURL; saveLLM(); };
     llmKeyEl.onchange = () => {
       const v = llmKeyEl.value.trim();

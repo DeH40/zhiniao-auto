@@ -371,6 +371,23 @@ const totalMin = sumMin + perMin * (n - known.length);
 
 ---
 
+## 考试页粘贴被禁用怎么办
+
+知鸟考试页带 `copyPasteEnabled: 0`，会**全局**拦截 `paste` / `contextmenu` / `selectstart`，连脚本面板里的输入框都中招，导致 API Key 粘不进去。
+
+三种解法，任选：
+
+1. **在非考试页填 Key**（最省事）。Key 存在 `GM_setValue`，一次填好全局可用。打开任意课程页填完，再进考场。
+2. **直接粘贴**。脚本在 `document-start` 就往 `window`/`document` 注册了捕获阶段监听，比页面层更早，遇到目标在 `#zna-panel` / `#zna-ai-card` 内就 `stopImmediatePropagation()`，页面拦截器收不到事件。`Ctrl+V` 的 `keydown` 也一并放行。
+3. **点「读剪贴板」**。走 `navigator.clipboard.readText()`，绕开 DOM 事件，粘贴被彻底禁死时的后路（需要浏览器授权剪贴板读取）。
+
+实测（模拟平台式全局拦截器）：
+
+```
+被拦截的目标: ['root']        ← 只有页面元素，没有 zna-llm-key
+Ctrl+V 被拦:  []             ← 输入框里的 Ctrl+V 没被拦
+```
+
 ## 路线图
 
 - **v4.0.0 规划中**：AI 答题助手 —— 见 [ROADMAP-v4.md](ROADMAP-v4.md)
