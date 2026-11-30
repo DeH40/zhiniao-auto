@@ -135,8 +135,54 @@ Tampermonkey 会自动弹出安装页，点「安装」即可。脚本内置 `@u
 - 分批时只统计**本批**要处理的数量，不是全部
 - **学习地图的任务没有片长字段**，见下节「为什么地图拿不到片长」
 - 没有片长时，脚本会用**片长缓存**（`zna.dur`，边跑边记）按已知项均值外推，所以跑过一轮之后地图也能预估
-- 「我的培训班」列表入口要先进入每个班才知道课程数，所以在第一个班载入前也是「暂无片长数据」
+- **没有任何片长数据时**（地图首次进场、签名头过期），面板会明确提示原因，不会瞎编数字
 - `isCompleted` 或 `learningProgress >= 100` 的项自动排除，预测只算真正待处理的
+
+---
+
+## 能不能直接调接口拿片长？
+
+**能。** 平台每个请求带 `headermap`（内含 `nonce` + `sign`）+ `sid`：
+
+```js
+// 裸 fetch
+{"code":-4,"message":"请先登录"}
+
+// 带上从页面真实请求里抓到的 headermap / sid
+{"code":"0","message":"操作成功"}
+```
+
+关键实验：抓到一份签名头后**改掉 URL 参数**（`curPage=1` → `curPage=2`）重放，服务端依然返回 `code: 0`。说明**签名不绑定 URL 参数**，一份头可以重放任意只读接口。
+
+于是脚本在 `document-start` 阶段钩住 `XMLHttpRequest.prototype.setRequestHeader` 和 `window.fetch`，把 `headermap` / `sid` 存下来：
+
+```js
+async function apiGet(path) {
+  const r = await fetch(API_BASE + path + '&os=99', { credentials: 'include', headers: AUTH });
+  const j = await r.json();
+  return String(j.code) === '0' ? j.body : null;
+}
+```
+
+拿到这个能力后，「我的培训班」页面一加载就能把每个班的课表拉下来：
+
+```
+// 只传 classId 就够，其余参数都可省
+trainingclass/queryCourse.do?trainingClassId=20261114725157
+
+→ 30 节课，每节带 costTime(分钟)
+```
+
+实测效果（19 个培训班，2 个进行中）：
+
+```
+预测: 快刷 ≈ 17分36秒 · 慢刷 1.25x ≈ 32小时12分 · 共 88 节
+缓存: {班A: {n:58, mins:1498}, 班B: {n:30, mins:917}}
+     88 × 12s = 1056s = 17分36秒        ✓
+     (1498+917)/1.25 = 1932min = 32h12m ✓
+```
+
+**注意**：签名头里的 `nonce` 带时间戳，过期后返回 `-4`，刷新页面即可。脚本只在只读 GET 上用它，不伪造任何写入请求。
 
 ---
 
