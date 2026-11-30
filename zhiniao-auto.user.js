@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      4.4.1
+// @version      4.4.2
 // @description  知鸟 zhi-niao.com 自动完成学习任务（培训班/我的课程/学习地图）+ V4 AI 答题助手（考试只给建议，绝不代替交卷）。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -1438,6 +1438,63 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     scanExam();
   }, 1500);
 
+  // ==================== 7c. 悬浮提示（? 图标） ====================
+  let tipEl = null;
+  let tipPinned = false;
+
+  function ensureTip() {
+    if (tipEl && document.body.contains(tipEl)) return tipEl;
+    tipEl = document.createElement('div');
+    tipEl.id = 'zna-tip';
+    Object.assign(tipEl.style, {
+      position: 'fixed', zIndex: 2147483647, width: '246px',
+      background: 'rgba(26,26,32,.98)', color: '#d8dbe0',
+      border: '1px solid #3a3a44', borderRadius: '8px',
+      padding: '9px 11px', font: '11px/1.55 -apple-system,Helvetica,Arial,sans-serif',
+      boxShadow: '0 10px 30px rgba(0,0,0,.55)', display: 'none',
+      whiteSpace: 'normal', pointerEvents: 'auto',
+    });
+    document.body.appendChild(tipEl);
+    return tipEl;
+  }
+
+  function showTip(anchor, html) {
+    const t = ensureTip();
+    t.innerHTML = html;
+    t.style.display = 'block';
+    const a = anchor.getBoundingClientRect();
+    const w = t.offsetWidth || 246, h = t.offsetHeight || 120;
+    let left = a.right + 10;
+    if (left + w > window.innerWidth - 8) left = Math.max(8, a.left - w - 10);
+    let top = a.top - 6;
+    if (top + h > window.innerHeight - 8) top = Math.max(8, window.innerHeight - h - 8);
+    t.style.left = left + 'px';
+    t.style.top = top + 'px';
+  }
+  function hideTip(force) {
+    if (tipPinned && !force) return;
+    if (tipEl) tipEl.style.display = 'none';
+  }
+
+  // 给某个 ? 图标挂上提示（浮层 + 点击可钉住）
+  function attachTip(el, html) {
+    if (!el) return;
+    Object.assign(el.style, {
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+      width: '14px', height: '14px', borderRadius: '50%',
+      border: '1px solid #4a4a55', color: '#9aa0a6', fontSize: '10px',
+      lineHeight: '1', cursor: 'help', userSelect: 'none', flex: '0 0 auto',
+    });
+    el.textContent = '?';
+    el.addEventListener('mouseenter', () => showTip(el, html));
+    el.addEventListener('mouseleave', () => { if (!tipPinned) hideTip(); });
+    el.addEventListener('click', e => {
+      e.stopPropagation();
+      tipPinned = !tipPinned;
+      if (tipPinned) showTip(el, html); else hideTip(true);
+    });
+  }
+
   // ==================== 8. 面板 ====================
   let panel, statusEl, logEl, cntEl, modeEl, kindEl, rateEl, batchEl, allEl, etaEl, audibleEl;
   let launcher = null;
@@ -1577,8 +1634,9 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     // 并行状态：有其它标签在跑就显示出来
     if (CFG.parallel && cntEl) {
       const used = slotCount();
-      const held = slotHeldByMe() || running;
-      cntEl.textContent += ` · 并行 ${used}/${slotLimit()}${held ? '' : '（排队中）'}`;
+      // 只有"正在运行但没抢到槽位"才算排队中；空闲时不该显示
+      const queued = running && !slotHeldByMe();
+      cntEl.textContent += ` · 并行 ${used}/${slotLimit()}${queued ? '（排队中）' : ''}`;
     }
 
     // 运行中的实时倍速（只有慢刷才有意义）
@@ -1698,13 +1756,15 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
           <span style="font-size:11px;color:#9aa0a6">并行度</span>
           <input id="zna-parallelism" type="number" min="1" max="9" value="${CFG.parallelism}"
             style="width:38px;background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:2px 4px;font-size:11px">
+          <span id="zna-help-parallel"></span>
         </div>
         <div style="display:flex;gap:5px;margin-top:5px;align-items:center">
           <span style="font-size:11px;color:#9aa0a6;width:28px">后台</span>
           <label style="display:flex;align-items:center;gap:3px;font-size:11px;color:#eee;cursor:pointer">
             <input id="zna-audible" type="checkbox" style="margin:0;accent-color:#e2004f" ${CFG.keepAudible ? 'checked' : ''}>
-            保活有声（有轻微声音，抗节流更稳）
+            保活有声
           </label>
+          <span id="zna-help-audible"></span>
         </div>
         <div style="font-size:10px;color:#5f6368;line-height:1.45;margin-top:4px">
           长任务请关闭浏览器的「睡眠标签页 / 内存节省 / 标签页卸载」，否则后台会被冻结。
@@ -1767,6 +1827,25 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     audibleEl = panel.querySelector('#zna-audible');
     parallelEl = panel.querySelector('#zna-parallel');
     parallelismEl = panel.querySelector('#zna-parallelism');
+    attachTip(panel.querySelector('#zna-help-parallel'), `
+      <b style="color:#e2004f">并行刷课四步</b><br>
+      1. 同一浏览器下开 N 个标签，都打开<b>同一个班</b><br>
+      2. 任一标签勾上「多标签分工」，<b>其它标签刷新即同步</b><br>
+      3. 「并行度」= 同时最多几个标签在跑（1–9）<br>
+      4. 每个标签都点「开始刷课」，自动分工<br><br>
+      面板显示 <code style="color:#e0b341">并行 2/3</code> 是「占用 / 上限」，
+      排队中的标签显示 <code style="color:#e0b341">并行 0/2（排队中）</code>。<br><br>
+      <span style="color:#f87171">注意</span>：无痕窗口 / 别的浏览器是独立 profile，
+      <b>不共享</b>状态，两边会重复刷同一批课。
+    `);
+    attachTip(panel.querySelector('#zna-help-audible'), `
+      <b style="color:#e2004f">保活有声</b><br>
+      勾上后不再静音（音量压到 <code>0.01</code>）。<br><br>
+      浏览器对「静音的后台页」会做更狠的计时器节流，
+      留一点音频输出能让长任务更稳。<br><br>
+      <span style="color:#9aa0a6">代价：会有轻微声音。快刷（十几秒一节）没必要开。</span>
+    `);
+
     aiToggleEl = panel.querySelector('#zna-ai-toggle');
     aiSetEl = panel.querySelector('#zna-ai-set');
     aiStateEl = panel.querySelector('#zna-ai-state');
