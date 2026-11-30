@@ -133,9 +133,46 @@ Tampermonkey 会自动弹出安装页，点「安装」即可。脚本内置 `@u
 - 12 秒是实测值（跳转 ~2s + 等 ended ~4s + 提交 3s + 路由切换 ~3s），可通过 `CFG.fastPer` 调整
 - 慢刷按输入框里的倍速实时换算，改倍速立刻重算
 - 分批时只统计**本批**要处理的数量，不是全部
-- **学习地图的任务没有片长字段**（`taskList` 只有 `resourceId` / `resourceType`），所以地图入口只有快刷预估，慢刷显示「暂无片长数据」
+- **学习地图的任务没有片长字段**，见下节「为什么地图拿不到片长」
+- 没有片长时，脚本会用**片长缓存**（`zna.dur`，边跑边记）按已知项均值外推，所以跑过一轮之后地图也能预估
 - 「我的培训班」列表入口要先进入每个班才知道课程数，所以在第一个班载入前也是「暂无片长数据」
 - `isCompleted` 或 `learningProgress >= 100` 的项自动排除，预测只算真正待处理的
+
+---
+
+## 为什么地图拿不到片长（深扒记录）
+
+结论：**学习地图整条链路上都没有片长字段**，只能靠跑的时候自己量。证据：
+
+| 接口 | 字段 | 结果 |
+|---|---|---|
+| `studymap/queryStudymapGateTask.do` | `taskList[]` | 固定 24 个字段，逐个查过：`cornerMarkInfo` `coursewareType` `endTime` `isAppAnonymous` `isObligatory` `isRemove` `isSceneDialog` `pointScore` `points` `questionHasSubmitted` `questionSubmitTimes` `resourceId` `resourceImage` `resourceParentId` `resourceParentName` `resourceStatus` `resourceType` `sortNo` `sourceType` `specialBonusRatio` `status` `studyMapMode` `studymapGateTaskId` `taskName` —— **无任何 time/duration/cost 字段** |
+| `studymap/queryStudymapGate.do` | 关卡 | 有 `taskNum` / `finishTaskNum`（数量），无时长 |
+| `course/queryCourseDetail.do` | `costTime` | 实测 N744018 / N986111 / N1444502 全为 **`null`** |
+| `course/queryCourseBaseInfo.do` | `coursePeriod` | `null` |
+| `course/play/queryStatus.do` | `maxPlayTime` | 有值（8 / 270 / 4331），但**不是总时长** —— 培训班那门课实际 1862s，这里只有 30。它更像"历史最大播放位置" |
+
+对照：`trainingclass/queryCourse.do`（培训班）和 `course/myCoursesList.do`（我的课程）返回的 `costTime` **是有值的**（单位分钟）。所以片长只在这些"列表类"接口里冗余返回，地图的任务对象没有。
+
+**最终方案**：`zna.dur` 缓存 + 均值外推。
+
+```js
+// 每门课读到真实 duration 就存下来
+saveDur(courseId, v.duration);
+
+// 预测时：已知项按实际，未知项按已知均值补
+const perMin = sumMin / known.length;
+const totalMin = sumMin + perMin * (n - known.length);
+```
+
+实测 12 个地图任务，写入 2 个已知片长后：
+
+```
+空缓存  → 快刷 ≈ 2分24秒 · 慢刷 片长未知
+2门已知 → 快刷 ≈ 2分24秒 · 慢刷 1.25x ≈ 6小时4分 (2/12 已知片长，余按均值补)
+```
+
+跑完一轮后缓存就齐了，第二次进场预估直接准。
 
 ---
 

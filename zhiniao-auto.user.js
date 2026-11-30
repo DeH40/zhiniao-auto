@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.2.0
+// @version      3.3.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -56,6 +56,21 @@
   };
   try { Object.assign(CFG, JSON.parse(localStorage.getItem('zna.cfg') || '{}')); } catch (e) {}
   const saveCfg = () => { try { localStorage.setItem('zna.cfg', JSON.stringify(CFG)); } catch (e) {} };
+
+  // 片长缓存：{ courseId: 秒 }。地图任务接口不带片长，只能边跑边学
+  let DUR = {};
+  try { DUR = JSON.parse(localStorage.getItem('zna.dur') || '{}'); } catch (e) { DUR = {}; }
+  function saveDur(id, sec) {
+    if (!id || !isFinite(sec) || sec <= 0) return;
+    DUR[id] = Math.round(sec);
+    try { localStorage.setItem('zna.dur', JSON.stringify(DUR)); } catch (e) {}
+  }
+  // 一项的片长（分钟）：接口给的 costTime 优先，其次缓存
+  function minsOf(it) {
+    if (it && isFinite(it.mins) && it.mins > 0) return it.mins;
+    if (it && DUR[it.id]) return DUR[it.id] / 60;
+    return 0;
+  }
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const logx = (...a) => console.log('%c[知鸟自动]', 'color:#e2004f;font-weight:700', ...a);
@@ -190,21 +205,31 @@
   }
 
   function estText() {
+    const list = pendingList();
+    const n = list.length;
+    const known = list.map(minsOf).filter(m => m > 0);
+    const sumMin = known.reduce((a, b) => a + b, 0);
+    const avgSec = known.length ? (sumMin / known.length) * 60 : 0;
+
     if (running) {
       const ela = (Date.now() - RUN.start) / 1000;
-      return `已用 ${dur(ela)} · 完成 ${RUN.done}/${RUN.total || '?'}`;
+      let out = `已用 ${dur(ela)} · 完成 ${RUN.done}/${RUN.total || '?'}`;
+      const left = Math.max(0, RUN.total - RUN.done);
+      if (left > 0 && avgSec > 0) {
+        const perItem = CFG.mode === 'fast' ? CFG.fastPer : avgSec / CFG.rate;
+        out += ` · 预计剩 ${dur(left * perItem)}`;
+      }
+      return out;
     }
-    const list = pendingList();
-    if (!list.length) return '';
-    const n = list.length;
-    const withMins = list.filter(c => isFinite(c.mins) && c.mins > 0);
-    const mins = withMins.reduce((a, c) => a + c.mins, 0);
 
+    if (!n) return '';
     let out = `快刷 ≈ ${dur(n * CFG.fastPer)}`;
-    if (withMins.length) {
-      const slow = dur(mins * 60 / CFG.rate);
-      out += ` · 慢刷 ${CFG.rate}x ≈ ${slow}`;
-      if (withMins.length < n) out += ` (仅 ${withMins.length}/${n} 有片长)`;
+    if (known.length) {
+      // 已知项按实际，未知项按已知均值补
+      const perMin = sumMin / known.length;
+      const totalMin = sumMin + perMin * (n - known.length);
+      out += ` · 慢刷 ${CFG.rate}x ≈ ${dur(totalMin * 60 / CFG.rate)}`;
+      out += known.length < n ? ` (${known.length}/${n} 已知片长，余按均值补)` : '';
     } else {
       out += ' · 慢刷 片长未知';
     }
@@ -262,6 +287,7 @@
     if (!v) { log(`${tag} ✗ ${label.slice(0, 16)} 无视频/超时`, 'bad'); return false; }
 
     const d = v.duration, fast = CFG.mode === 'fast';
+    saveDur(courseId, d);                 // 学到就存，下次估得准
     try { v.muted = true; } catch (e) {}
     try { v.playbackRate = fast ? 1 : CFG.rate; } catch (e) {}
 
