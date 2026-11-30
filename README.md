@@ -18,10 +18,12 @@
 
 ## 功能
 
-- **三入口**（自动识别当前页面）
+- **四入口**（自动识别当前页面）
   - **我的培训班**：`#/home/myTrainingClass` —— 一次跑完所有「进行中」的培训班
   - **培训班**：`#/home/myTrainingCourseList/{classId}`
+  - **我的课程**：`#/home/myCourse`
   - **学习地图**：`#/home/studyMapList` → `#/home/studyDetail/{studymapId}`
+- **耗时预测**：面板实时显示「快刷 ≈ X · 慢刷 Nx ≈ Y」，执行中显示已用时间与进度
 - **双模式**
   - **快刷**：把 `currentTime` 直接设到片尾前 2 秒，播完即上报，约 10 秒/节
   - **慢刷**：静音正常播放（可调 1.0–2.0x），挂到后台也能继续，时间戳自然
@@ -60,6 +62,7 @@ Tampermonkey 会自动弹出安装页，点「安装」即可。脚本内置 `@u
 |---|---|
 | 入口 | 自动识别的当前页面类型 |
 | 已载入 N 个 · 本批 全部 | 数据是否抓到；本批上限 |
+| 快刷 ≈ X · 慢刷 Nx ≈ Y | **耗时预测**（金色行），运行中变成「已用 / 完成」 |
 | 快刷 / 慢刷 | 模式切换 |
 | 每批 [10] 个 ☑ 全部 | 默认勾选「全部」；取消后才按数字限量 |
 | 倍速 [1.25] x | 仅慢刷生效 |
@@ -86,6 +89,10 @@ Tampermonkey 会自动弹出安装页，点「安装」即可。脚本内置 `@u
          └ GET  trainingclass/queryCourse.do?trainingClassId=…
                 → body[]，每条一个 courseId
 
+我的课程 （无父级）
+         └ GET  course/myCoursesList.do?required=-1&sortType=1&curPage=1&numPerPage=30
+                → body.courseArr[]，含 courseId + costTime(分钟) + isCompleted + learningProgress
+
 学习地图 studymapId
          └ POST studymap/queryStudyMapPushStaffList.do
                 reqStatus=0 未学习 / 1 已学习
@@ -111,6 +118,24 @@ Tampermonkey 会自动弹出安装页，点「安装」即可。脚本内置 `@u
 
 1. **跳转回弹**：`currentTime` 设完再 `play()`，App 会把位置拉回原处。脚本做了 `readyState ≥ 2` 等待 + 设完校验重试（最多 8 次）
 2. **弹窗拦截点击**：`请始终保持课程窗口最大化` 是个全覆盖 `MuiDialog`，还会反复重建。脚本每 800ms 扫一遍删除
+
+---
+
+## 耗时预测怎么算的
+
+每个课程项都带 `costTime`（单位：**分钟**，即片长），预测公式：
+
+```
+快刷 ≈ 待处理数 × 12 秒
+慢刷 ≈ Σ(costTime) × 60 ÷ 倍速
+```
+
+- 12 秒是实测值（跳转 ~2s + 等 ended ~4s + 提交 3s + 路由切换 ~3s），可通过 `CFG.fastPer` 调整
+- 慢刷按输入框里的倍速实时换算，改倍速立刻重算
+- 分批时只统计**本批**要处理的数量，不是全部
+- **学习地图的任务没有片长字段**（`taskList` 只有 `resourceId` / `resourceType`），所以地图入口只有快刷预估，慢刷显示「暂无片长数据」
+- 「我的培训班」列表入口要先进入每个班才知道课程数，所以在第一个班载入前也是「暂无片长数据」
+- `isCompleted` 或 `learningProgress >= 100` 的项自动排除，预测只算真正待处理的
 
 ---
 
