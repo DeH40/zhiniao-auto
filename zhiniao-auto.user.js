@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.13.2
+// @version      3.14.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -812,6 +812,17 @@
   let panel, statusEl, logEl, cntEl, modeEl, kindEl, rateEl, batchEl, allEl, etaEl, audibleEl;
   let launcher = null;
 
+  // 把坐标夹进可视区（面板宽 236、标题栏高约 34）
+  function clampPos(left, top) {
+    const W = panel ? (panel.offsetWidth || 236) : 236;
+    const maxL = Math.max(0, window.innerWidth - W - 8);
+    const maxT = Math.max(0, window.innerHeight - 40);
+    return {
+      l: Math.min(Math.max(0, left), maxL),
+      t: Math.min(Math.max(0, top), maxT),
+    };
+  }
+
   // 点了 ✕ 之后留个球，随时点回来（原来是直接销毁节点，只能刷新页面）
   function showLauncher() {
     if (launcher) { launcher.style.display = 'flex'; return; }
@@ -1079,11 +1090,9 @@
     try {
       const pos = JSON.parse(localStorage.getItem('zna.pos') || 'null');
       if (pos) {
-        // 夹回视口内：窗口变小/换屏幕后旧坐标可能跑到屏幕外
-        const l = Math.min(Math.max(0, parseFloat(pos.l) || 0), Math.max(0, innerWidth - 270));
-        const t = Math.min(Math.max(0, parseFloat(pos.t) || 0), Math.max(0, innerHeight - 120));
-        panel.style.left = l + 'px';
-        panel.style.top = t + 'px';
+        const c = clampPos(parseFloat(pos.l) || 0, parseFloat(pos.t) || 0);
+        panel.style.left = c.l + 'px';
+        panel.style.top = c.t + 'px';
       }
     } catch (e) {}
     (function draggable() {
@@ -1098,8 +1107,9 @@
       });
       document.addEventListener('mousemove', e => {
         if (!on) return;
-        panel.style.left = Math.max(0, ox + e.clientX - sx) + 'px';
-        panel.style.top = Math.max(0, oy + e.clientY - sy) + 'px';
+        const c = clampPos(ox + e.clientX - sx, oy + e.clientY - sy);
+        panel.style.left = c.l + 'px';
+        panel.style.top = c.t + 'px';
       });
       document.addEventListener('mouseup', () => {
         if (!on) return;
@@ -1140,6 +1150,19 @@
   if (document.body) buildPanel();
   else document.addEventListener('DOMContentLoaded', buildPanel, { once: true });
   window.addEventListener('hashchange', () => { renderPanel(); });
+
+  // 窗口缩放/换屏幕后把面板拉回可视区（否则就"看不见了"）
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (!panel || panel.style.display === 'none') return;
+      const c = clampPos(parseFloat(panel.style.left) || 0, parseFloat(panel.style.top) || 0);
+      panel.style.left = c.l + 'px';
+      panel.style.top = c.t + 'px';
+      try { localStorage.setItem('zna.pos', JSON.stringify({ l: c.l + 'px', t: c.t + 'px' })); } catch (e) {}
+    }, 200);
+  });
 
   window.__ZNA__ = {
     get classes() { return CLASSES; },
