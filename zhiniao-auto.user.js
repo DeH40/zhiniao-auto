@@ -1,13 +1,18 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.14.1
-// @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
+// @version      4.0.0
+// @description  知鸟 zhi-niao.com 自动完成学习任务（培训班/我的课程/学习地图）+ V4 AI 答题助手（考试只给建议，绝不代替交卷）。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
 // @run-at       document-start
-// @grant        none
 // @license      MIT
+// @grant        GM_xmlhttpRequest
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        unsafeWindow
+// @connect      *
+// @noframes
 // @homepageURL  https://github.com/DeH40/zhiniao-auto
 // @supportURL   https://github.com/DeH40/zhiniao-auto/issues
 // @downloadURL  https://raw.githubusercontent.com/DeH40/zhiniao-auto/main/zhiniao-auto.user.js
@@ -42,7 +47,9 @@
 
 (function () {
   'use strict';
-  if (window.__ZNA__) return;
+  // 有了 GM_* 之后脚本跑在沙箱里，页面级对象要走 unsafeWindow
+  const W = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+  if (W.__ZNA__) return;
 
   const CFG = {
     mode: 'fast',     // fast 快刷 | slow 挂机慢刷
@@ -110,6 +117,8 @@
       else if (url.includes('studymap/queryStudyMapPushStaffList.do')) target = 'maps';
       else if (url.includes('studymap/queryStudymapGateTask.do')) target = 'tasks';
       else if (url.includes('studymap/queryStudymapGate.do')) target = 'gates';
+      else if (url.includes('exam/new/getNewExamDetails.do')) target = 'examcfg';
+      else if (url.includes('exam/new/queryNewExamPaper.do')) target = 'exampaper';
       if (target) {
         this.addEventListener('readystatechange', () => {
           if (this.readyState !== 4) return;
@@ -173,6 +182,13 @@
     } else if (kind === 'gates' && Array.isArray(b)) {
       GATES = b.map(g => ({ id: g.studymapGateId, level: g.gateLevel, name: g.gateName }));
       logx('关卡', GATES.length);
+    } else if (kind === 'examcfg') {
+      EXAM.cfg = b;
+      logx('考试配置', { 监考: b.invigilationLevel, 切屏: b.isFlipScreen, 录屏: b.isOpenScreenRecording });
+    } else if (kind === 'exampaper') {
+      EXAM.paper = b;
+      EXAM.attemptId = b.attemptId;
+      logx('试卷', (b.questionIdList || []).length, '题');
     } else if (kind === 'tasks' && b.taskList) {
       for (const t of b.taskList) {
         if (!t.resourceId) continue;
@@ -200,8 +216,8 @@
       } catch (e) {}
       return SRH.apply(this, arguments);
     };
-    const of = window.fetch;
-    window.fetch = function (input, init) {
+    const of = W.fetch;
+    W.fetch = function (input, init) {
       try {
         const h = (init && init.headers) || (input && input.headers);
         if (h) {
@@ -809,6 +825,299 @@
     return null;
   }
 
+  // ==================== 7b. AI 答题助手（V4） ====================
+  // 边界：正式考试**只给建议 + 解析**，选答由用户点，交卷永不自动。
+  const EXAM = { cfg: null, paper: null, attemptId: '', seen: new Map(), asking: false, card: null };
+
+  const LLM = {
+    baseURL: 'https://api.deepseek.com/v1',
+    apiKey: '',
+    model: 'deepseek-chat',
+    timeoutMs: 12000,
+    maxTokens: 400,
+    temperature: 0.2,
+  };
+  function loadLLM() {
+    try {
+      const saved = (typeof GM_getValue === 'function')
+        ? GM_getValue('zna.llm', null)
+        : JSON.parse(localStorage.getItem('zna.llm') || 'null');
+      if (saved) Object.assign(LLM, saved);
+    } catch (e) {}
+  }
+  function saveLLM() {
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue('zna.llm', LLM);
+      else localStorage.setItem('zna.llm', JSON.stringify(LLM));
+    } catch (e) {}
+  }
+  loadLLM();
+
+  // GM_xmlhttpRequest 绕 CORS；没有 GM 时回落 fetch（只对允许 CORS 的端点/本地 mock 有效）
+  function httpPost(url, headers, body, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: 'POST', url, headers, data: body, timeout: timeoutMs || 12000,
+          onload: r => resolve({ status: r.status, text: r.responseText }),
+          onerror: () => reject(new Error('网络错误')),
+          ontimeout: () => reject(new Error('请求超时')),
+          onabort: () => reject(new Error('已中止')),
+        });
+      } else {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), timeoutMs || 12000);
+        W.fetch(url, { method: 'POST', headers, body, signal: ctrl.signal })
+          .then(async r => resolve({ status: r.status, text: await r.text() }))
+          .catch(e => reject(new Error(e.name === 'AbortError' ? '请求超时' : '网络错误')))
+          .finally(() => clearTimeout(t));
+      }
+    });
+  }
+
+  const LLM_PROMPT = (q) => {
+    const multi = /多選|多选/.test(q.type || '');
+    return `你是课程答题助手。请从选项中选出正确答案。
+
+只输出一个 json 对象，不要任何多余文字：
+{"choice": ${multi ? '[1,3]' : '1'}, "confidence": 0.8, "why": "<30 字以内依据>"}
+
+规则：
+- 题型是「${q.type || '单选题'}」${multi ? '，是多选题，choice 必须是数组，可含多个序号' : '，是单选题，choice 必须是单个整数'}
+- choice 用选项序号（从 1 开始），必须落在 1~${q.opts.length} 之间
+- confidence 是 0~1 的小数，表示你有多确定
+
+【题干】${q.stem}
+【选项】
+${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
+  };
+
+  // 单次调用；端点不支持 response_format 时自动回退
+  async function callLLM(messages, opts) {
+    const url = LLM.baseURL.replace(/\/+$/, '') + '/chat/completions';
+    const mk = (withJson) => JSON.stringify(Object.assign({
+      model: LLM.model,
+      temperature: 0,                       // 答题要确定性，不要发散
+      max_tokens: opts.maxTokens || LLM.maxTokens,
+      messages,
+    }, withJson ? { response_format: { type: 'json_object' } } : {}));
+
+    const headers = {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + LLM.apiKey,
+    };
+    let r = await httpPost(url, headers, mk(true), opts.timeout || LLM.timeoutMs);
+    if (r.status === 400 && /response_format|json_object/i.test(r.text || '')) {
+      logx('端点不支持 response_format，回退普通模式');
+      r = await httpPost(url, headers, mk(false), opts.timeout || LLM.timeoutMs);
+    }
+    return r;
+  }
+
+  // 仅在失败时用：直接重问一遍，提示要修正（DeepSeek JSON 模式偶发空内容）
+  function looksLikeJsonEmpty(t) {
+    const c = (t || '').trim();
+    return c === '' || c === '""' || c === '{}';
+  }
+
+  const stripFence = t => {
+    const m = /```(?:json)?\s*([\s\S]*?)```/i.exec(t || '');
+    return m ? m[1] : (t || '');
+  };
+
+  function parseChoice(raw, opts) {
+    const txt = stripFence(raw).trim();
+    let obj = null;
+    try { obj = JSON.parse(txt); } catch (e) {}
+
+    if (!obj) {
+      // 收紧兜底：只认 "choice"/"answer" 键，绝不裸猜数字
+      const m = /"(?:choice|choices|answer)"\s*:\s*"?\[?([\d,\s]+)\]?"?/i.exec(txt);
+      if (m) {
+        const nums = m[1].split(',').map(x => parseInt(x, 10)).filter(n => n > 0);
+        if (nums.length) obj = { choice: nums.length > 1 ? nums : nums[0] };
+      }
+    }
+    if (!obj) return null;
+
+    let arr = Array.isArray(obj.choice) ? obj.choice
+            : Array.isArray(obj.choices) ? obj.choices
+            : [obj.choice];
+    arr = [...new Set(arr.map(n => parseInt(n, 10)).filter(n => n >= 1 && n <= opts.length))];
+    if (!arr.length) return null;
+
+    return {
+      idxs: arr.sort((a, b) => a - b),
+      keys: arr.map(n => opts[n - 1].key).join(''),
+      confidence: Math.max(0, Math.min(1, +obj.confidence || 0)),
+      why: String(obj.why || '').slice(0, 120),
+    };
+  }
+
+  async function askLLM(q) {
+    if (!LLM.apiKey) throw new Error('未配置 API Key');
+    const sys = { role: 'system', content: '你只输出 json，不解释、不加代码块。' };
+    const user = { role: 'user', content: LLM_PROMPT(q) };
+
+    let r = await callLLM([sys, user], {});
+    if (r.status < 200 || r.status >= 300) {
+      throw new Error(`HTTP ${r.status} ${String(r.text || '').slice(0, 80)}`);
+    }
+    let content = '';
+    try {
+      const j = JSON.parse(r.text);
+      content = (((j.choices || [])[0] || {}).message || {}).content || '';
+    } catch (e) { throw new Error('响应不是 JSON'); }
+
+    let ans = parseChoice(content, q.opts);
+
+    // 空内容 / 解析失败 → 一次修复重试
+    if (!ans) {
+      const reason = looksLikeJsonEmpty(content) ? '上次输出为空' : `上次输出无法解析：${String(content).slice(0, 60)}`;
+      logx(reason + '，重试一次');
+      r = await callLLM([sys, user, { role: 'assistant', content: String(content).slice(0, 200) },
+                         { role: 'user', content: reason + '。请严格只输出 json 对象。' }],
+                        { maxTokens: Math.max(LLM.maxTokens, 600) });
+      if (r.status >= 200 && r.status < 300) {
+        try {
+          const j2 = JSON.parse(r.text);
+          content = (((j2.choices || [])[0] || {}).message || {}).content || '';
+          ans = parseChoice(content, q.opts);
+        } catch (e) {}
+      }
+    }
+    if (!ans) throw new Error('模型输出无法解析（已重试）');
+    return ans;
+  }
+
+  // 读当前题目（选择器来自 M1 侦察，容器 id 即 questionId）
+  function readExamQuestion() {
+    const box = document.querySelector('.exam_question_box');
+    if (!box) return null;
+    const holder = box.closest('[id]');
+    const qid = holder ? holder.id : '';
+    const stemEl = box.querySelector('.index-module__container--3OYVI');
+    const stem = stemEl ? stemEl.textContent.trim() : '';
+    const nos = [...box.querySelectorAll('.single_ption_no')];
+    const opts = nos.map(n => {
+      const t = n.parentElement.querySelector('.jss572') || n.parentElement.querySelector('div');
+      return {
+        key: n.textContent.trim(),
+        text: t ? t.textContent.trim() : '',
+        row: n.parentElement.parentElement,
+      };
+    }).filter(o => o.text);
+    if (!qid || !stem || !opts.length) return null;
+    const typeEl = document.querySelector('.jss289');
+    return { qid, stem, opts, type: typeEl ? typeEl.textContent.trim() : '' };
+  }
+
+  // 反作弊体检：无人监考才给建议
+  function examGuard() {
+    const c = EXAM.cfg || {};
+    if (+c.invigilationLevel > 0) return '本场有监考（invigilationLevel>0），AI 助手已停用';
+    if (c.faceImgUploaded && c.isNeedSignature) return '本场要求人脸/签名，AI 助手已停用';
+    if (!LLM.apiKey) return '未配置 API Key';
+    return '';
+  }
+
+  function ensureCard() {
+    if (EXAM.card && document.body.contains(EXAM.card)) return EXAM.card;
+    const d = document.createElement('div');
+    d.id = 'zna-ai-card';
+    Object.assign(d.style, {
+      position: 'fixed', right: '10px', bottom: '10px', width: '272px',
+      zIndex: 2147483647, background: 'rgba(18,18,22,.97)', color: '#eee',
+      border: '1px solid #2a2a33', borderRadius: '10px', padding: '10px 12px',
+      font: '12px -apple-system,Helvetica,Arial,sans-serif',
+      boxShadow: '0 8px 28px rgba(0,0,0,.5)', display: 'none',
+    });
+    document.body.appendChild(d);
+    EXAM.card = d;
+    return d;
+  }
+
+  function renderAdvice(q, state, advice, err) {
+    const d = ensureCard();
+    d.style.display = '';
+    const conf = advice ? Math.round(advice.confidence * 100) : 0;
+    const confColor = !advice ? '#8b8f96' : conf >= 60 ? '#4ade80' : conf >= 35 ? '#e0b341' : '#f87171';
+    d.innerHTML = `
+      <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+        <b style="color:#4aa8ff">AI 答题建议</b>
+        <span id="zna-ai-x" style="cursor:pointer;color:#888">✕</span>
+      </div>
+      <div style="font-size:11px;color:#9aa0a6;margin-bottom:4px">${q.type || '选择题'} · ${q.opts.length} 个选项</div>
+      <div style="font-size:12px;color:#ddd;line-height:1.45;max-height:52px;overflow:auto;margin-bottom:6px">${q.stem.slice(0, 90)}</div>
+      ${state === 'loading' ? '<div style="color:#e0b341">查询中…</div>' : ''}
+      ${state === 'error' ? `<div style="color:#f87171">${(err || '').slice(0, 90)}</div>` : ''}
+      ${advice ? `
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+          <b style="font-size:16px;color:#e2004f">${advice.keys}</b>
+          <span style="font-size:11px;color:${confColor}">置信 ${conf}%</span>
+        </div>
+        <div style="font-size:11px;color:#9aa0a6;line-height:1.4;margin-bottom:7px">${advice.why || '（无解析）'}</div>
+        <button id="zna-ai-fill" style="width:100%;padding:6px 0;border-radius:6px;border:1px solid #3a3a44;
+          background:#26262e;color:#eee;cursor:pointer;font-size:12px">填入 ${advice.keys}（不提交）</button>
+      ` : ''}
+      <div style="font-size:10px;color:#5f6368;margin-top:6px">仅建议 · 交卷请自行确认</div>`;
+
+    d.querySelector('#zna-ai-x').onclick = () => { d.style.display = 'none'; };
+
+    if (advice) {
+      d.querySelector('#zna-ai-fill').onclick = () => {
+        const cur = readExamQuestion();
+        if (!cur || cur.qid !== q.qid) { renderAdvice(q, 'error', null, '题目已切换，请重新查询'); return; }
+        const picked = [];
+        advice.idxs.forEach(i => {
+          const t = cur.opts[i - 1];
+          if (t && t.row) { t.row.click(); picked.push(t.key); }
+        });
+        log(`已填入 ${picked.join('')}（未提交）`, 'ok');
+      };
+    }
+  }
+
+  async function scanExam() {
+    if (EXAM.asking) return;
+    const q = readExamQuestion();
+    if (!q) return;
+    if (EXAM.seen.has(q.qid)) {
+      const hit = EXAM.seen.get(q.qid);
+      renderAdvice(q, hit.state, hit.advice, hit.err);
+      return;
+    }
+    const guard = examGuard();
+    if (guard) {
+      EXAM.seen.set(q.qid, { state: 'error', err: guard });
+      renderAdvice(q, 'error', null, guard);
+      return;
+    }
+
+    EXAM.asking = true;
+    EXAM.seen.set(q.qid, { state: 'loading' });
+    renderAdvice(q, 'loading');
+    try {
+      const advice = await askLLM(q);
+      EXAM.seen.set(q.qid, { state: 'ok', advice });
+      renderAdvice(q, 'ok', advice);
+      log(`第 ${q.qid} 题 → 建议 ${advice.keys}（${Math.round(advice.confidence * 100)}%）`);
+    } catch (e) {
+      EXAM.seen.set(q.qid, { state: 'error', err: e.message });
+      renderAdvice(q, 'error', null, e.message);
+      log(`AI 失败：${e.message}`, 'bad');
+    } finally {
+      EXAM.asking = false;
+    }
+  }
+
+  // 考试页才启动扫描
+  setInterval(() => {
+    const onExam = /examDetail|examPaper|examAnswer/.test(location.hash) || document.querySelector('.exam_question_box');
+    if (!onExam) { if (EXAM.card) EXAM.card.style.display = 'none'; return; }
+    scanExam();
+  }, 1500);
+
   // ==================== 8. 面板 ====================
   let panel, statusEl, logEl, cntEl, modeEl, kindEl, rateEl, batchEl, allEl, etaEl, audibleEl;
   let launcher = null;
@@ -848,6 +1157,7 @@
     document.body.appendChild(launcher);
   }
   let liveRate, liveRateVal;
+  let llmUrlEl, llmKeyEl, llmModelEl, llmTestBtn, llmStEl;
   let btnMain, progWrap, progBar, progTxt, setBox, setToggle, modeTxt;
   let setOpen = true;          // 设置区是否展开
 
@@ -1040,6 +1350,18 @@
             保活有声（有轻微声音，抗节流更稳）
           </label>
         </div>
+        <div style="margin-top:8px;border-top:1px solid #2a2a33;padding-top:7px">
+          <div style="font-size:11px;color:#9aa0a6;margin-bottom:4px">AI 答题 · 仅考试给建议</div>
+          <input id="zna-llm-url" placeholder="接口地址" style="width:100%;box-sizing:border-box;margin-bottom:4px;
+            background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:3px 5px;font-size:11px">
+          <input id="zna-llm-key" type="password" placeholder="API Key（存本机）" style="width:100%;box-sizing:border-box;margin-bottom:4px;
+            background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:3px 5px;font-size:11px">
+          <input id="zna-llm-model" placeholder="模型名" style="width:100%;box-sizing:border-box;margin-bottom:4px;
+            background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:3px 5px;font-size:11px">
+          <button id="zna-llm-test" style="width:100%">测试连接</button>
+          <div id="zna-llm-st" style="font-size:10px;color:#8b8f96;margin-top:4px;line-height:1.4"></div>
+        </div>
+
         <button id="zna-refetch" style="width:100%;margin-top:7px">刷新页面重载数据</button>
       </div>
 
@@ -1067,6 +1389,46 @@
     batchEl = panel.querySelector('#zna-batch');
     allEl = panel.querySelector('#zna-all');
     audibleEl = panel.querySelector('#zna-audible');
+    llmUrlEl = panel.querySelector('#zna-llm-url');
+    llmKeyEl = panel.querySelector('#zna-llm-key');
+    llmModelEl = panel.querySelector('#zna-llm-model');
+    llmTestBtn = panel.querySelector('#zna-llm-test');
+    llmStEl = panel.querySelector('#zna-llm-st');
+    llmUrlEl.value = LLM.baseURL;
+    llmKeyEl.value = LLM.apiKey ? '••••••••' : '';
+    llmModelEl.value = LLM.model;
+    llmUrlEl.onchange = () => { LLM.baseURL = llmUrlEl.value.trim() || LLM.baseURL; saveLLM(); };
+    llmKeyEl.onchange = () => {
+      const v = llmKeyEl.value.trim();
+      if (v && !/^•+$/.test(v)) { LLM.apiKey = v; saveLLM(); }
+    };
+    llmModelEl.onchange = () => { LLM.model = llmModelEl.value.trim() || LLM.model; saveLLM(); };
+    llmTestBtn.onclick = async () => {
+      llmStEl.textContent = '测试中…';
+      llmStEl.style.color = '#e0b341';
+      if (!LLM.apiKey) { llmStEl.textContent = '请先填 API Key'; llmStEl.style.color = '#f87171'; return; }
+      try {
+        const t0 = Date.now();
+        const url = LLM.baseURL.replace(/\/+$/, '') + '/chat/completions';
+        const r = await httpPost(url, {
+          'Content-Type': 'application/json', 'Authorization': 'Bearer ' + LLM.apiKey,
+        }, JSON.stringify({
+          model: LLM.model, max_tokens: 8, temperature: 0,
+          messages: [{ role: 'user', content: '回复 ok' }],
+        }), 15000);
+        if (r.status >= 200 && r.status < 300) {
+          llmStEl.textContent = `连接成功 · ${Date.now() - t0}ms`;
+          llmStEl.style.color = '#4ade80';
+        } else {
+          llmStEl.textContent = `失败 HTTP ${r.status}：${String(r.text).slice(0, 60)}`;
+          llmStEl.style.color = '#f87171';
+        }
+      } catch (e) {
+        llmStEl.textContent = '失败：' + e.message;
+        llmStEl.style.color = '#f87171';
+      }
+    };
+
     liveRate = panel.querySelector('#zna-liverate');
     liveRateVal = panel.querySelector('#zna-rval');
 
@@ -1185,7 +1547,7 @@
     }, 200);
   });
 
-  window.__ZNA__ = {
+  W.__ZNA__ = {
     get classes() { return CLASSES; },
     get mycourses() { return MYCOURSES; },
     get courses() { return COURSES; },
@@ -1197,5 +1559,7 @@
     run, stop: () => { stopFlag = true; },
     setMode: m => { CFG.mode = m; saveCfg(); renderPanel(); },
     cfg: CFG,
+    llm: LLM,          // 调试/外部配置用
+    exam: EXAM,
   };
 })();

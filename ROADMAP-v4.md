@@ -86,7 +86,23 @@
 
 > Key 保存在本机浏览器，请勿在公用电脑使用。切换设备需要重新填写。
 
-### 3. 结构化输出
+### 3. 结构化输出（v4.0.0 已实现）
+
+**选型结论：用 JSON mode，不用 function calling。**
+
+单选分类这种"输出极小、schema 固定"的任务，function calling 多出来的 `tool_calls` 结构只会增加失败面；DeepSeek 的 function calling 还标注 beta，实测偶发不按 schema 调用。JSON mode 是官方主推路线，且 OpenAI/vLLM/Ollama/OneAPI 基本都兼容。
+
+三层容错：
+
+| 层 | 做法 |
+|---|---|
+| 1 | `response_format: {type:'json_object'}`；prompt 中必须出现 "json" 并给出 schema 示例 |
+| 2 | 端点返回 400 且提到 `response_format` → **自动去掉该参数重发**（兼容 Ollama/老网关） |
+| 3 | 空内容 / 解析失败 → 带上错误输出**修复重试一次**（`max_tokens` 提到 600，避免 JSON 被截断） |
+
+解析兜底收紧过：只认 `"choice"\|"choices"\|"answer"` 键，**不再裸猜数字**（旧版 `\b([1-9])\b` 会误匹配解析文字里的数字）。
+
+参数上 `temperature: 0`，答题要确定性不要发散。
 
 DeepSeek / GPT 均支持 `response_format: { type: 'json_object' }`。Prompt 要点：
 
@@ -101,7 +117,7 @@ DeepSeek / GPT 均支持 `response_format: { type: 'json_object' }`。Prompt 要
 2. ...
 ```
 
-解析链：`JSON.parse` → 正则抠 `"choice":\s*(\d)` → 全失败则标 `?` 转人工。
+输出同时兼容单选与多选：单选 `{"choice": 1}`，多选 `{"choice": [1,3]}`，统一归一化成 `idxs[]` 再按选项数量做范围校验。
 
 ### 4. 防抖与限流
 
@@ -246,6 +262,18 @@ faceImgUploaded: null       recognitionStatus: 0    isAutoSubmit: 0
 - M2/M4 的 Scanner 只需观察 `.exam_question_box` 出现
 - 去重键直接用容器 `id`（questionId），比文本 hash 更可靠
 - **删除原计划里的「提交」相关代码路径**，不实现
+
+### 已实现（v4.0.0 部分）
+
+- ✅ LLM 客户端（`GM_xmlhttpRequest` 绕 CORS，无 GM 时回落 `fetch` 便于本地 mock 测试）
+- ✅ JSON mode + 400 回退 + 修复重试 + 收紧解析
+- ✅ 单选/多选统一 schema
+- ✅ 考试页扫描：`.exam_question_box` → 容器 `id` 去重 → 串行请求
+- ✅ 建议卡：题干 + 建议选项 + 置信度配色 + 解析 + `[填入 X（不提交）]`
+- ✅ 反作弊体检：`invigilationLevel > 0` 或要求人脸/签名 → 直接停手
+- ✅ 面板 AI 配置区：端点 / Key / 模型 / 测试连接
+
+**未实现（故意）**：交卷、自动选答（考试场景）。「填入」必须用户点击。
 
 > ⚠️ 侦察中我在一次真实 attempt 里点了一个选项（未交卷），该 attempt 会在 30 分钟后自动过期，占用次数 0（本场剩余次数无限）。
 
