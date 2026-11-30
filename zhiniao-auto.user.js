@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.11.0
+// @version      3.12.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -53,6 +53,7 @@
     metaTimeout: 30,
     settleMs: 3000,
     fastPer: 12,      // 快刷每项预计耗时(秒)，实测 10-12s
+    keepAudible: false, // 后台保活：极低音量占住音频输出，避免后台计时器被节流（会有一点点声音）
   };
   try { Object.assign(CFG, JSON.parse(localStorage.getItem('zna.cfg') || '{}')); } catch (e) {}
   const saveCfg = () => { try { localStorage.setItem('zna.cfg', JSON.stringify(CFG)); } catch (e) {} };
@@ -284,15 +285,84 @@
   ['requestFullscreen', 'webkitRequestFullscreen'].forEach(k => {
     if (HTMLElement.prototype[k]) HTMLElement.prototype[k] = () => Promise.resolve();
   });
+  // ==================== 2b. 后台播放保活 ====================
+  // 后台刷课的 6 个坑，逐个堵：
+  //   ① 页面被判定 hidden → 平台主动暂停
+  //   ② visibilitychange / blur / pagehide 事件被平台监听
+  //   ③ 后台 requestAnimationFrame 不再触发 → 用 rAF 计时的播放器会"卡住"
+  //   ④ 平台调用 video.pause() 停掉播放
+  //   ⑤ 后台计时器被节流到 1 次/分钟 → 看门狗变瘸子
+  //   ⑥ 静音播放不算"有声"，仍会被 intensive throttling 盯上
+
+  // 真实的可见性（从原始 getter 读，绕过我们自己的伪造）
+  const _hiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+  function realHidden() {
+    try { return _hiddenDesc ? _hiddenDesc.get.call(document) : false; } catch (e) { return false; }
+  }
+
+  // ① 伪造"始终可见 + 始终有焦点"
   try {
     Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
     Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
+    Object.defineProperty(document, 'webkitHidden', { get: () => false, configurable: true });
+    document.hasFocus = () => true;
   } catch (e) {}
+
+  // ② 运行中吞掉 visibilitychange / blur / pagehide（捕获阶段先手）
+  const SWALLOW = ['visibilitychange', 'webkitvisibilitychange', 'blur', 'pagehide', 'freeze'];
+  SWALLOW.forEach(t => {
+    const h = e => { if (running) e.stopImmediatePropagation(); };
+    document.addEventListener(t, h, true);
+    window.addEventListener(t, h, true);
+  });
+
+  // ③ 后台 rAF 停摆 → 用 setTimeout 顶（很多播放器的进度计时依赖 rAF）
+  const _raf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+  if (_raf) {
+    window.requestAnimationFrame = cb => realHidden()
+      ? setTimeout(() => cb(performance.now()), 32)
+      : _raf(cb);
+  }
+
+  // ④ 后台时禁止平台 pause()（只看当前这一个视频，避免影响切课程时的正常卸载）
+  const _pause = HTMLMediaElement.prototype.pause;
+  HTMLMediaElement.prototype.pause = function () {
+    try {
+      if (running && realHidden() && this === getVideo() && !this.ended) return;
+    } catch (e) {}   // getVideo 尚未初始化时别炸
+    return _pause.apply(this, arguments);
+  };
+
+  // ⑤ Worker 心跳：后台主线程计时器被节流时，worker 里的 setInterval 相对更稳
+  let heartbeat = null;
+  function startHeartbeat(fn, ms) {
+    if (heartbeat) return;
+    try {
+      const src = 'let t;onmessage=e=>{' +
+        "if(e.data==='start'){t=setInterval(()=>postMessage(0)," + ms + ');}' +
+        "if(e.data==='stop'){clearInterval(t);}};";
+      const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+      w.onmessage = () => { try { fn(); } catch (e) {} };
+      w.postMessage('start');
+      heartbeat = w;
+    } catch (e) { /* CSP 禁 blob worker 时静默降级到主线程 interval */ }
+  }
+
+  // ⑥ 可选：轻微有声，避免被当成"静音后台页"重点节流
+  function applyAudible(v) {
+    if (!v) return;
+    if (CFG.keepAudible) {
+      if (v.muted) v.muted = false;
+      if (v.volume > 0.02) v.volume = 0.01;
+    } else if (!v.muted) {
+      v.muted = true;
+    }
+  }
   setInterval(() => nukeDialogs(running), 800);
 
   // 播放看门狗：只要在跑，视频被暂停就拉起来（不管走到哪一步、有没有弹窗）
   let resumeCount = 0, lastResumeLog = 0;
-  setInterval(() => {
+  function playbackWatchdog() {
     if (!running) return;
     const v = getVideo();
     if (!v || !isFinite(v.duration) || v.duration <= 0 || v.ended) return;
@@ -302,8 +372,10 @@
       try { v.playbackRate = wantRate; } catch (e) {}
     }
 
+    applyAudible(v);
+
     if (v.paused) {
-      try { v.muted = true; } catch (e) {}
+      try { if (!CFG.keepAudible) v.muted = true; } catch (e) {}
       const pr = v.play();
       if (pr && pr.then) {
         pr.then(() => {
@@ -319,7 +391,9 @@
         });
       }
     }
-  }, 1000);
+  }
+  setInterval(playbackWatchdog, 1000);
+  startHeartbeat(playbackWatchdog, 1000);   // 后台主线程被节流时的备份心跳
 
   // 白屏看门狗：SPA 崩了（React 容器被清空）就自动重载，避免整批任务陪着一起死
   let lastReload = 0;
@@ -475,7 +549,7 @@
 
     const d = v.duration, fast = CFG.mode === 'fast';
     saveDur(courseId, d);                 // 学到就存，下次估得准
-    try { v.muted = true; } catch (e) {}
+    applyAudible(v);
     try { v.playbackRate = fast ? 1 : CFG.rate; } catch (e) {}
 
     if (fast) {
@@ -733,7 +807,7 @@
   }
 
   // ==================== 8. 面板 ====================
-  let panel, statusEl, logEl, cntEl, modeEl, kindEl, rateEl, batchEl, allEl, etaEl;
+  let panel, statusEl, logEl, cntEl, modeEl, kindEl, rateEl, batchEl, allEl, etaEl, audibleEl;
   let btnMain, progWrap, progBar, progTxt, setBox, setToggle, modeTxt;
   let setOpen = true;          // 设置区是否展开
 
@@ -809,6 +883,7 @@
     if (rateEl) { rateEl.disabled = CFG.mode === 'fast'; rateEl.style.opacity = CFG.mode === 'fast' ? .45 : 1; }
     if (batchEl) { batchEl.disabled = CFG.all; batchEl.style.opacity = CFG.all ? .4 : 1; }
     if (allEl) allEl.checked = CFG.all;
+    if (audibleEl) audibleEl.checked = CFG.keepAudible;
   }
 
   function buildPanel() {
@@ -870,6 +945,13 @@
             <input id="zna-all" type="checkbox" style="margin:0;accent-color:#e2004f" ${CFG.all ? 'checked' : ''}> 全部
           </label>
         </div>
+        <div style="display:flex;gap:5px;margin-top:5px;align-items:center">
+          <span style="font-size:11px;color:#9aa0a6;width:28px">后台</span>
+          <label style="display:flex;align-items:center;gap:3px;font-size:11px;color:#eee;cursor:pointer">
+            <input id="zna-audible" type="checkbox" style="margin:0;accent-color:#e2004f" ${CFG.keepAudible ? 'checked' : ''}>
+            保活有声（有轻微声音，抗节流更稳）
+          </label>
+        </div>
         <button id="zna-refetch" style="width:100%;margin-top:7px">刷新页面重载数据</button>
       </div>
 
@@ -896,6 +978,7 @@
     rateEl = panel.querySelector('#zna-rate');
     batchEl = panel.querySelector('#zna-batch');
     allEl = panel.querySelector('#zna-all');
+    audibleEl = panel.querySelector('#zna-audible');
     etaEl = panel.querySelector('#zna-eta');
     btnMain = panel.querySelector('#zna-main');
     progWrap = panel.querySelector('#zna-progwrap');
@@ -918,6 +1001,11 @@
     };
     batchEl.onchange = e => { CFG.batch = Math.max(1, +e.target.value || 1); saveCfg(); renderPanel(); };
     allEl.onchange = () => { CFG.all = allEl.checked; saveCfg(); renderPanel(); };
+    audibleEl.onchange = () => {
+      CFG.keepAudible = audibleEl.checked; saveCfg();
+      const v = getVideo(); if (v) applyAudible(v);
+      renderPanel();
+    };
     rateEl.onchange = e => { CFG.rate = Math.min(3, Math.max(1, +e.target.value || 1)); saveCfg(); renderPanel(); };
 
     // 拖拽

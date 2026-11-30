@@ -30,7 +30,7 @@
 - **自动下一节**：一节播完自动跳下一节 / 下一个地图任务
 - **默认全刷**，也可勾掉「全部」按批限量
 - 自动处理平台的干扰弹窗（`请始终保持课程窗口最大化`、`播放倍速异常` 等）
-- 劫持 `document.hidden` / `visibilityState`，切标签页不会被判离开
+- **后台播放保活**：切标签页/最小化后照常播放计时，详见下节
 - **播放看门狗**：运行中每秒检查，视频被暂停/倍速被改就立刻拉回来（`play()` 被自动播放策略拦下时退而点播放按钮）
 - 干扰弹窗用 CSS `!important` 隐藏，压得住 MUI 的重渲染（行内样式会被框架重写掉）
 - 拦截强制全屏 API
@@ -84,6 +84,7 @@ Tampermonkey 会自动弹出安装页，点「安装」即可。脚本内置 `@u
 | 金色行 | 耗时预测，当前模式排在前面 |
 | 进度条 | 运行中显示，含 `12 / 87` |
 | 设置 | 可折叠，**运行中自动收起**，避免误改 |
+| 后台 → 保活有声 | 勾上后不再静音（`volume=0.01`），后台抗节流更稳，代价是有点声音 |
 | 每批 N 节 | **总数语义**：跨培训班累计，不是每个班各 N 节 |
 
 配置存在 `localStorage`（`zna.cfg` / `zna.pos`），刷新不丢。面板可拖拽、可折叠（`─`）。
@@ -200,6 +201,39 @@ Tampermonkey 会自动弹出安装页，点「安装」即可。脚本内置 `@u
 - 没有片长时，脚本会用**片长缓存**（`zna.dur`，边跑边记）按已知项均值外推，所以跑过一轮之后地图也能预估
 - **没有任何片长数据时**（地图首次进场、签名头过期），面板会明确提示原因，不会瞎编数字
 - `isCompleted` 或 `learningProgress >= 100` 的项自动排除，预测只算真正待处理的
+
+---
+
+## 后台播放保活（6 个坑）
+
+切到别的标签页还能继续刷，光伪造 `document.hidden` 是不够的。实际有 6 层：
+
+| # | 坑 | 处理 |
+|---|---|---|
+| ① | 页面被判 hidden，平台主动暂停 | `Object.defineProperty(document,'hidden',{get:()=>false})` + `visibilityState` + `hasFocus()=>true` |
+| ② | 平台监听 `visibilitychange` / `blur` / `pagehide` / `freeze` | 捕获阶段 `stopImmediatePropagation()`，运行中直接吞掉 |
+| ③ | 后台 `requestAnimationFrame` 不再触发，靠 rAF 计时的播放器会"卡住" | 真实 hidden 时把 `requestAnimationFrame` 降级成 `setTimeout(cb,32)` |
+| ④ | 平台自己调 `video.pause()` 停掉播放 | 打补丁：`running && realHidden()` 时忽略 `pause()`（只针对当前 video，不影响切课程时的正常卸载） |
+| ⑤ | 后台计时器被节流到 1 次/分钟，看门狗变瘸子 | 用 **Web Worker** 里跑 `setInterval` 作备份心跳（CSP 禁 blob worker 时静默降级） |
+| ⑥ | 静音播放不算"有声"，仍会被 intensive throttling 盯上 | 可选「后台保活有声」：`volume=0.01` + 取消静音，占住音频输出 |
+
+真实读取可见性要靠原始 getter，绕过自己的伪造：
+
+```js
+const _hiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+const realHidden = () => _hiddenDesc.get.call(document);
+```
+
+实测（切到新标签页把课程页顶到后台）：
+
+```
+已切后台 | document.hidden = False | visibilityState = visible
+后台调用 pause() 后 paused = False          ← 被拦下
+后台 15 秒：ct 477.0 → 492.0（前进 15.0s，1x）  ← 满速推进，没被节流
+```
+
+- 面板「设置 → 后台 → 保活有声」默认**关闭**（全程静音）。开启后有轻微声音，但抗浏览器节流更稳。
+- 建议：慢刷挂长任务时开着；快刷十几秒一节，没必要。
 
 ---
 
