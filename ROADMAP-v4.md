@@ -1,6 +1,6 @@
 # V4 规划：AI 答题助手
 
-> 状态：**已确认范围，待 M1 侦察**
+> 状态：**M1 侦察已完成 ✅**，待开发 M2
 > 目标版本：`v4.0.0`
 > 确认日期：2026-11-30
 
@@ -162,7 +162,92 @@ Key 未配置      → 启发式：最长选项 / 含"以上都对" → 标记"�
 | **M4 练习/测试** | 建议模式 + 解析展示 | 只填不提交，用户点选后才生效 | 1 天 |
 | **M5 错题本** | 收集答错/低置信度题，导出 Markdown | 可导出复习清单 | 0.5 天 |
 
-**M1 是硬前置**：不拿到真实页面结构就写选择器，等于重演 v1 白屏事故。
+**M1 已完成**，结果见下节。
+
+---
+
+## 五之二、M1 侦察结果
+
+侦察对象：`2026年全员安全意识`（`examDetail/2163914`，10 题单选 / 30 分钟 / 100 分 / 80 及格 / 次数无限）
+
+### 路由
+
+```
+#/home/examDetail/{examId}?classId={classId}&source=0&examType=online
+```
+
+### 接口清单
+
+| 接口 | 方法 | 说明 | 可用性 |
+|---|---|---|---|
+| `exam/new/queryNewExamPaper.do` | POST `{examId}` | 返回 `attemptId`、`questionIdList[]`、`testNo`、`versionNo` | ✅ |
+| `exam/new/queryQuestionDetail.do` | POST `{examId, questionIds[], questionNodeIds[], testNo, attemptId}` | 题目详情 | ❌ **返回加密 base64 密文**（12.7KB），前端解密后渲染 |
+| `exam/new/queryNewExamRemainTime.do` | GET | `{remainSeconds, recognitionStatus}` | ✅ |
+| `exam/new/getNewExamDetails.do` | GET `?testId` | 考试配置 + 反作弊开关 | ✅ |
+| `exam/new/queryQuestionAnswer.do` | POST | 标准答案 | ❌ 返回 37B（需权限） |
+
+**结论：题目只能从 DOM 读，走不了接口。** 但 DOM 里就是明文，够用。
+
+### DOM 结构（已验证）
+
+```html
+<div id="164501490">                      <!-- 容器 id = questionId，最稳的锚点 -->
+  <div class="jss387 exam_question_box">  <!-- exam_question_box 是稳定类名 -->
+    <div class="index-module__container--3OYVI">   <!-- CSS Module 类名稳定 -->
+      <div class="jss572">题干…</div>
+    </div>
+    <div class="jss703">
+      <div class="jss704">                        <!-- 选项行 -->
+        <div class="jss688">
+          <span class="jss689 single_ption_no">A</span>   <!-- 稳定类名（平台自己拼错成 ption） -->
+          <div class="jss572">选项文本</div>
+        </div>
+      </div>
+      …B / C / D
+    </div>
+  </div>
+</div>
+```
+
+选择器方案：
+
+```js
+const box   = document.querySelector('.exam_question_box');
+const qid   = box.closest('[id]').id;                       // 题目去重键
+const stem  = box.querySelector('.index-module__container--3OYVI').textContent.trim();
+const opts  = [...document.querySelectorAll('.single_ption_no')].map(n => ({
+  key:  n.textContent.trim(),                               // "A"
+  text: n.parentElement.querySelector('.jss572').textContent.trim(),
+  row:  n.parentElement.parentElement,                      // 点击目标
+}));
+```
+
+### 关键行为验证
+
+- ✅ 点击选项 → **不发任何网络请求**，纯前端暂存
+- ✅ `已答` 计数 0 → 1 正确变化
+- ✅ 切换下一题结构完全一致（`qid` 从 `164501490` → `164501497`）
+- ✅ 交卷按钮 = `DIV.jss337`（文本「交卷」）
+
+**这条验证决定了整个 V4 的技术路线**：填充答案 = 点 DOM，**提交是独立动作**。所以「自动填 + 永不交卷」不只是策略约定，物理上也做不到误提交。
+
+### 反作弊配置（本场考试实测）
+
+```
+invigilationLevel: 0        isFlipScreen: 0         isOpenScreenRecording: 0
+isOpenScreenShot: 0         copyPasteEnabled: 0     isNeedSignature: 0
+faceImgUploaded: null       recognitionStatus: 0    isAutoSubmit: 0
+```
+
+本场**无人监考、无切屏检测、无录屏/截屏检测、无人脸**，只禁用了复制粘贴。但这是**单场配置**，其他考试可能不同 —— 脚本必须每场读取 `getNewExamDetails.do` 的开关，遇到 `invigilationLevel > 0` 或 `faceImgUploaded` 要求时直接停手。
+
+### 对后续里程碑的影响
+
+- M2/M4 的 Scanner 只需观察 `.exam_question_box` 出现
+- 去重键直接用容器 `id`（questionId），比文本 hash 更可靠
+- **删除原计划里的「提交」相关代码路径**，不实现
+
+> ⚠️ 侦察中我在一次真实 attempt 里点了一个选项（未交卷），该 attempt 会在 30 分钟后自动过期，占用次数 0（本场剩余次数无限）。
 
 ---
 
