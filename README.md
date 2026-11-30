@@ -468,6 +468,10 @@ const totalMin = sumMin + perMin * (n - known.length);
 Ctrl+V 被拦:  []             ← 输入框里的 Ctrl+V 没被拦
 ```
 
+## 版本历史
+
+完整改动记录见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v4.4.1**。
+
 ## 路线图
 
 - **v4.0.0 规划中**：AI 答题助手 —— 见 [ROADMAP-v4.md](ROADMAP-v4.md)
