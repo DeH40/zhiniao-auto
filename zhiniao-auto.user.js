@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      4.1.1
+// @version      4.4.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务（培训班/我的课程/学习地图）+ V4 AI 答题助手（考试只给建议，绝不代替交卷）。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -61,6 +61,8 @@
     settleMs: 3000,
     fastPer: 12,      // 快刷每项预计耗时(秒)，实测 10-12s
     keepAudible: false, // 后台保活：极低音量占住音频输出，避免后台计时器被节流（会有一点点声音）
+    parallel: false,    // 多标签并行：用 localStorage 租约分工，各标签领不同的课
+    parallelism: 2,     // 并行度：同时最多有几个标签在跑，多出来的排队
   };
   try { Object.assign(CFG, JSON.parse(localStorage.getItem('zna.cfg') || '{}')); } catch (e) {}
   const saveCfg = () => { try { localStorage.setItem('zna.cfg', JSON.stringify(CFG)); } catch (e) {} };
@@ -102,7 +104,7 @@
   let LIST_HASH = '';
   let running = false, stopFlag = false, lastReport = null;
   const ENDED_OK = new Set();   // 收到过 isPlayEnd:1 的 courseId（累计，不只看最后一次）
-  const RUN = { start: 0, done: 0, total: 0, kind: null };
+  const RUN = { start: 0, done: 0, total: 0, kind: null, curId: null };
 
   // ==================== 1. 钩 XHR ====================
   (function hookXHR() {
@@ -119,12 +121,13 @@
       else if (url.includes('studymap/queryStudymapGate.do')) target = 'gates';
       else if (url.includes('exam/new/getNewExamDetails.do')) target = 'examcfg';
       else if (url.includes('exam/new/queryNewExamPaper.do')) target = 'exampaper';
+      else if (url.includes('course/play/queryStatus.do')) target = 'playstatus';
       if (target) {
         this.addEventListener('readystatechange', () => {
           if (this.readyState !== 4) return;
           try {
             const j = JSON.parse(this.responseText);
-            take(target, j);
+            take(target, j, this.__zurl);
           } catch (e) {}
         });
       }
@@ -141,7 +144,7 @@
     };
   })();
 
-  function take(kind, j) {
+  function take(kind, j, url) {
     const b = j && j.body;
     if (!b) return;
     if (kind === 'classes' && Array.isArray(b.classArr)) {
@@ -182,6 +185,12 @@
     } else if (kind === 'gates' && Array.isArray(b)) {
       GATES = b.map(g => ({ id: g.studymapGateId, level: g.gateLevel, name: g.gateName }));
       logx('关卡', GATES.length);
+    } else if (kind === 'playstatus') {
+      const m = /[?&]courseId=([^&]+)/.exec(url || '');
+      PLAY_STATUS.courseId = m ? m[1] : '';
+      PLAY_STATUS.latest = +((b || {}).learnProgressLatestTime || 0);
+      PLAY_STATUS.maxPlay = +((b || {}).maxPlayTime || 0);
+      PLAY_STATUS.ts = Date.now();
     } else if (kind === 'examcfg') {
       EXAM.cfg = b;
       logx('考试配置', { 监考: b.invigilationLevel, 切屏: b.isFlipScreen, 录屏: b.isOpenScreenRecording });
@@ -301,6 +310,100 @@
   ['requestFullscreen', 'webkitRequestFullscreen'].forEach(k => {
     if (HTMLElement.prototype[k]) HTMLElement.prototype[k] = () => Promise.resolve();
   });
+  // ==================== 1c. 多标签并行：任务租约 ====================
+  // 每个标签有独立 TAB_ID；抢到某个 courseId 的租约才处理它。
+  // 租约 90s 过期，运行中每 20s 续一次，标签挂掉后别的标签会自动捡回来。
+  const TAB_ID = (() => {
+    try {
+      let t = sessionStorage.getItem('zna.tab');
+      if (!t) { t = Math.random().toString(36).slice(2, 8); sessionStorage.setItem('zna.tab', t); }
+      return t;
+    } catch (e) { return 'x' + Math.random().toString(36).slice(2, 8); }
+  })();
+  const LEASE_KEY = 'zna.lease';
+  const LEASE_TTL = 90000;
+
+  function readLeases() {
+    try { return JSON.parse(localStorage.getItem(LEASE_KEY) || '{}') || {}; } catch (e) { return {}; }
+  }
+  function writeLeases(o) {
+    try { localStorage.setItem(LEASE_KEY, JSON.stringify(o)); } catch (e) {}
+  }
+  const leaseAlive = l => !!l && (Date.now() - (l.ts || 0)) < LEASE_TTL;
+
+  function leaseClaim(id) {
+    if (!CFG.parallel) return true;
+    const all = readLeases();
+    for (const k in all) if (!leaseAlive(all[k])) delete all[k];
+    if (all[id] && all[id].tab !== TAB_ID && leaseAlive(all[id])) return false;
+    all[id] = { tab: TAB_ID, ts: Date.now() };
+    writeLeases(all);
+    return true;
+  }
+  function leaseRefresh(id) {
+    if (!CFG.parallel || !id) return;
+    const all = readLeases();
+    if (all[id] && all[id].tab === TAB_ID) { all[id].ts = Date.now(); writeLeases(all); }
+  }
+  function leaseRelease(id) {
+    if (!id) return;
+    const all = readLeases();
+    if (all[id] && all[id].tab === TAB_ID) { delete all[id]; writeLeases(all); }
+  }
+  function leasedByOthers() {
+    const out = new Set();
+    if (!CFG.parallel) return out;
+    const all = readLeases();
+    for (const k in all) if (leaseAlive(all[k]) && all[k].tab !== TAB_ID) out.add(k);
+    return out;
+  }
+  // ---- 并发槽位：限制同时跑几个标签 ----
+  const SLOT_KEY = 'zna.slots';
+  const SLOT_TTL = 25000;                 // 槽位 25s 不心跳就作废
+
+  function readSlots() {
+    let o = {};
+    try { o = JSON.parse(localStorage.getItem(SLOT_KEY) || '{}') || {}; } catch (e) {}
+    const now = Date.now();
+    for (const k in o) if (now - (o[k].ts || 0) > SLOT_TTL) delete o[k];
+    return o;
+  }
+  function writeSlots(o) { try { localStorage.setItem(SLOT_KEY, JSON.stringify(o)); } catch (e) {} }
+  const slotLimit = () => Math.max(1, Math.min(9, +CFG.parallelism || 2));
+  function slotCount() { return Object.keys(readSlots()).length; }
+  function slotHeldByMe() { return !!readSlots()[TAB_ID]; }
+
+  function slotTryAcquire() {
+    if (!CFG.parallel) return true;
+    const all = readSlots();
+    if (all[TAB_ID]) { all[TAB_ID].ts = Date.now(); writeSlots(all); return true; }
+    if (Object.keys(all).length >= slotLimit()) return false;
+    all[TAB_ID] = { ts: Date.now() };
+    writeSlots(all);
+    return true;
+  }
+  function slotRefresh() {
+    if (!CFG.parallel) return;
+    const all = readSlots();
+    if (all[TAB_ID]) { all[TAB_ID].ts = Date.now(); writeSlots(all); }
+  }
+  function slotRelease() {
+    const all = readSlots();
+    if (all[TAB_ID]) { delete all[TAB_ID]; writeSlots(all); }
+  }
+
+  function parallelInfo() {
+    const all = readLeases();
+    const tabs = new Set();
+    let mine = 0;
+    for (const k in all) {
+      if (!leaseAlive(all[k])) continue;
+      tabs.add(all[k].tab);
+      if (all[k].tab === TAB_ID) mine++;
+    }
+    return { tabs: tabs.size, mine };
+  }
+
   // ==================== 2b. 后台播放保活 ====================
   // 后台刷课的 6 个坑，逐个堵：
   //   ① 页面被判定 hidden → 平台主动暂停
@@ -405,6 +508,8 @@
   function playbackWatchdog() {
     if (!running) return;
     refreshLiveUI();
+    if (RUN.curId && Math.random() < 0.05) leaseRefresh(RUN.curId);   // 约 20s 续一次
+    if (Math.random() < 0.2) slotRefresh();                          // 约 5s 续一次槽位
     const v = getVideo();
     if (!v || !isFinite(v.duration) || v.duration <= 0 || v.ended) return;
 
@@ -435,6 +540,20 @@
   }
   setInterval(playbackWatchdog, 1000);
   startHeartbeat(playbackWatchdog, 1000);   // 后台主线程被节流时的备份心跳
+
+  // 冻结看门狗：只跑在主线程。浏览器把后台标签"睡眠"后，主线程计时器会停，
+  // 用相邻两次 tick 的间隔就能抓到；worker 心跳不受影响，所以不能用它来测。
+  let lastMainTick = Date.now(), lastFreezeWarn = 0;
+  setInterval(() => {
+    const now = Date.now();
+    const gap = now - lastMainTick;
+    lastMainTick = now;
+    if (!running || gap < 15000) return;
+    if (now - lastFreezeWarn < 300000) return;      // 5 分钟最多提醒一次
+    lastFreezeWarn = now;
+    log(`⚠ 主线程卡了 ${Math.round(gap / 1000)} 秒，标签页可能被浏览器冻结了`, 'bad');
+    log('请关闭「睡眠标签页 / 内存节省 / 标签页卸载」，否则长任务会断', 'bad');
+  }, 1000);
 
   // 白屏看门狗：SPA 崩了（React 容器被清空）就自动重载，避免整批任务陪着一起死
   let lastReload = 0;
@@ -468,10 +587,12 @@
   // 当前入口下「这一批要跑什么」
   function pendingList() {
     const k = currentKind();
-    if (k === 'map') return TASKS.filter(t => !t.removed && t.type === 1);
+    const taken = leasedByOthers();          // 并行时排除已被其它标签领走的
+    const free = arr => arr.filter(c => !taken.has(c.id));
+    if (k === 'map') return free(TASKS.filter(t => !t.removed && t.type === 1));
     if (k === 'classlist') return CLASSES.filter(c => +c.state === 1);
-    if (k === 'mycourse') return cap(MYCOURSES.filter(c => !c.done));
-    return cap(COURSES.filter(c => !c.done));
+    if (k === 'mycourse') return cap(free(MYCOURSES.filter(c => !c.done)));
+    return cap(free(COURSES.filter(c => !c.done)));
   }
 
   // 统一统计：n = 待处理「节」数（不是"个培训班"），sumMin = 总片长(分钟)
@@ -571,11 +692,28 @@
     return false;
   }
 
+  // 课程详情页目录里如果已经挂了「已學」徽章，说明这节刷完了（列表快照可能过期）
+  function badgeDone() {
+    return [...document.querySelectorAll('span,div,i')].some(e =>
+      e.children.length === 0 && /^(已學|已学|已完成|已完成学习)$/.test((e.textContent || '').trim()));
+  }
+
   // ==================== 4. 完成一个课程（双入口共用） ====================
   async function finishCourse(courseId, label, tag, exitHash) {
+    RUN.curId = courseId;
+    leaseRefresh(courseId);
     setStatus(`${tag} 打开 ${label.slice(0, 18)}`);
+    PLAY_STATUS.courseId = '';
     location.hash = `#/home/courseDetail/${courseId}`;
     await sleep(1200);
+
+    // ① 目录里已有「已學」徽章 → 直接跳过，不浪费时间播
+    if (await waitFor(() => (badgeDone() ? true : null), 4)) {
+      log(`${tag} ${label.slice(0, 16)} 已是已学状态，跳过`, 'ok');
+      leaseRelease(courseId);
+      RUN.curId = null;
+      return true;
+    }
 
     const v = await waitFor(() => {
       const el = getVideo();
@@ -586,6 +724,15 @@
       const blocked = document.querySelector('.MuiDialog-root');
       log(`${tag} ✗ ${label.slice(0, 16)} ${blocked ? '被弹窗挡住' : '无视频/超时'}`, 'bad');
       return false;
+    }
+
+    // ② 服务端记录的位置已经接近片尾 → 也视为完成（徽章没渲染出来时的兜底）
+    if (PLAY_STATUS.courseId === courseId && PLAY_STATUS.latest > 0 &&
+        PLAY_STATUS.latest >= v.duration - 10) {
+      log(`${tag} 服务端进度 ${mmss(PLAY_STATUS.latest)}/${mmss(v.duration)}，已学，跳过`, 'ok');
+      leaseRelease(courseId);
+      RUN.curId = null;
+      return true;
     }
 
     const d = v.duration, fast = CFG.mode === 'fast';
@@ -629,6 +776,8 @@
     // 所以先切走再判定，否则永远读到空。
     if (exitHash) { location.hash = exitHash; await sleep(1400); }
     const ok = ENDED_OK.has(courseId);
+    leaseRelease(courseId);
+    RUN.curId = null;
     log(`${tag} ${ok ? '✓' : '?'} ${label.slice(0, 16)}`, ok ? 'ok' : 'bad');
     return ok;
   }
@@ -654,11 +803,48 @@
     let ok = 0;
     for (let i = 0; i < todo.length; i++) {
       if (stopFlag) break;
+      if (!leaseClaim(todo[i].id)) { log(`[${i + 1}/${todo.length}] 已被其它标签领走，跳过`); continue; }
       if (await finishCourse(todo[i].id, todo[i].name, `[${i + 1}/${todo.length}]`, LIST_HASH || '#/home/myCourse')) ok++;
       RUN.done = i + 1;
       renderPanel();
     }
     return ok;
+  }
+
+  // 开始前用接口重拉一次完成状态：列表快照可能过期（别的标签/设备先刷完了）
+  async function refreshDoneState() {
+    if (!AUTH) return false;
+    const h = location.hash || '';
+    const m = h.match(/myTrainingCourseList\/(\d+)/);
+    if (m) {
+      const body = await apiGet(`trainingclass/queryCourse.do?trainingClassId=${m[1]}`);
+      if (Array.isArray(body) && body.length) {
+        const before = COURSES.filter(c => c.done).length;
+        COURSES = body.map(c => ({
+          id: c.courseId, name: c.name, done: !!c.haveLearned,
+          mins: parseFloat(c.costTime) || 0,
+        }));
+        const after = COURSES.filter(c => c.done).length;
+        if (after > before) log(`状态已刷新：新增 ${after - before} 节为已完成`, 'ok');
+        renderPanel();
+        return true;
+      }
+    }
+    if (h.includes('myCourse')) {
+      const body = await apiGet('course/myCoursesList.do?required=-1&sortType=1&curPage=1&numPerPage=30');
+      if (body && Array.isArray(body.courseArr)) {
+        const before = MYCOURSES.filter(c => c.done).length;
+        MYCOURSES = body.courseArr.map(c => ({
+          id: c.courseId, name: c.courseName || '', mins: parseFloat(c.costTime) || 0,
+          done: c.isCompleted === true || c.isCompleted === '1' || Number(c.learningProgress) >= 100,
+        }));
+        const after = MYCOURSES.filter(c => c.done).length;
+        if (after > before) log(`状态已刷新：新增 ${after - before} 节为已完成`, 'ok');
+        renderPanel();
+        return true;
+      }
+    }
+    return false;
   }
 
   // ==================== 5. 预取：不进班也算得出总时长 ====================
@@ -699,6 +885,7 @@
     let ok = 0;
     for (let i = 0; i < todo.length; i++) {
       if (stopFlag) break;
+      if (!leaseClaim(todo[i].id)) { log(`[${i + 1}/${todo.length}] 已被其它标签领走，跳过`); continue; }
       if (await finishCourse(todo[i].id, todo[i].name, `[${i + 1}/${todo.length}]`, '#/home/myCourse')) ok++;
       RUN.done = i + 1;
       renderPanel();
@@ -785,6 +972,7 @@
 
       for (let i = 0; i < courses.length; i++) {
         if (stopFlag) break;
+        if (!leaseClaim(courses[i].id)) { log(`  [${i + 1}/${courses.length}] 已被其它标签领走`, 'bad'); continue; }
         if (await finishCourse(courses[i].id, courses[i].name, `  [${i + 1}/${courses.length}]`,
                                `#/home/studyDetail/${m.id}`)) ok++;
         RUN.done = i + 1;
@@ -814,6 +1002,22 @@
     const est = estText();                       // 必须在 running=true 之前算，否则会走"已用"分支
 
     running = true; stopFlag = false;
+
+    // 并行度控制：槽位满了就排队等，最多等 10 分钟
+    if (CFG.parallel && !slotTryAcquire()) {
+      log(`并行度已满（${slotCount()}/${slotLimit()}），排队等空位…`);
+      setStatus(`排队中 ${slotCount()}/${slotLimit()}`);
+      const got = await waitFor(() => slotTryAcquire(), 600);
+      if (!got) {
+        log('等不到空位，已取消', 'bad');
+        running = false; setStatus(''); renderPanel();
+        return;
+      }
+      log('拿到空位，开始', 'ok');
+    }
+
+    try { await refreshDoneState(); } catch (e) {}   // 先对齐服务端状态
+
     RUN.kind = kind;
     RUN.total = stats().n || pendingList().length;   // 按「节」计，不是按「班」计
     RUN.start = Date.now(); RUN.done = 0;
@@ -835,6 +1039,8 @@
 
     running = false;
     RUN.kind = null;
+    slotRelease();
+    leaseRelease(RUN.curId);
     setStatus('');
     renderPanel();
   }
@@ -852,6 +1058,8 @@
   // ==================== 7b. AI 答题助手（V4） ====================
   // 边界：正式考试**只给建议 + 解析**，选答由用户点，交卷永不自动。
   const EXAM = { cfg: null, paper: null, attemptId: '', seen: new Map(), asking: false, card: null };
+  // 服务端记录的最后播放位置：用来判断"这节其实已经刷完了"
+  const PLAY_STATUS = { courseId: '', latest: 0, maxPlay: 0, ts: 0 };
 
   const LLM = {
     baseURL: 'https://api.deepseek.com/v1',
@@ -1271,7 +1479,7 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     };
     document.body.appendChild(launcher);
   }
-  let liveRate, liveRateVal;
+  let liveRate, liveRateVal, parallelEl, parallelismEl;
   let llmUrlEl, llmKeyEl, llmModelEl, llmTestBtn, llmStEl, llmPasteBtn;
   let btnMain, progWrap, progBar, progTxt, setBox, setToggle, modeTxt;
   let setOpen = true;          // 设置区是否展开
@@ -1365,6 +1573,13 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
       btnMain.style.borderColor = running ? '#555' : '#e2004f';
     }
 
+    // 并行状态：有其它标签在跑就显示出来
+    if (CFG.parallel && cntEl) {
+      const used = slotCount();
+      const held = slotHeldByMe() || running;
+      cntEl.textContent += ` · 并行 ${used}/${slotLimit()}${held ? '' : '（排队中）'}`;
+    }
+
     // 运行中的实时倍速（只有慢刷才有意义）
     if (liveRate) {
       const show = running && CFG.mode === 'slow';
@@ -1388,6 +1603,12 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     if (batchEl) { batchEl.disabled = CFG.all; batchEl.style.opacity = CFG.all ? .4 : 1; }
     if (allEl) allEl.checked = CFG.all;
     if (audibleEl) audibleEl.checked = CFG.keepAudible;
+    if (parallelEl) parallelEl.checked = CFG.parallel;
+    if (parallelismEl) {
+      parallelismEl.value = CFG.parallelism;
+      parallelismEl.disabled = !CFG.parallel;
+      parallelismEl.style.opacity = CFG.parallel ? 1 : .4;
+    }
   }
 
   function buildPanel() {
@@ -1459,11 +1680,34 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
           </label>
         </div>
         <div style="display:flex;gap:5px;margin-top:5px;align-items:center">
+          <span style="font-size:11px;color:#9aa0a6;width:28px">并行</span>
+          <label style="display:flex;align-items:center;gap:3px;font-size:11px;color:#eee;cursor:pointer">
+            <input id="zna-parallel" type="checkbox" style="margin:0;accent-color:#e2004f" ${CFG.parallel ? 'checked' : ''}>
+            多标签分工
+          </label>
+          <span style="font-size:11px;color:#9aa0a6">并行度</span>
+          <input id="zna-parallelism" type="number" min="1" max="9" value="${CFG.parallelism}"
+            style="width:38px;background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:2px 4px;font-size:11px">
+        </div>
+        <div style="display:flex;gap:5px;margin-top:5px;align-items:center">
           <span style="font-size:11px;color:#9aa0a6;width:28px">后台</span>
           <label style="display:flex;align-items:center;gap:3px;font-size:11px;color:#eee;cursor:pointer">
             <input id="zna-audible" type="checkbox" style="margin:0;accent-color:#e2004f" ${CFG.keepAudible ? 'checked' : ''}>
             保活有声（有轻微声音，抗节流更稳）
           </label>
+        </div>
+        <div style="font-size:10px;color:#5f6368;line-height:1.45;margin-top:4px">
+          长任务请关闭浏览器的「睡眠标签页 / 内存节省 / 标签页卸载」，否则后台会被冻结。
+          <span id="zna-hint" style="color:#e0b341;cursor:pointer;text-decoration:underline">怎么关？</span>
+        </div>
+        <div id="zna-hintbox" style="display:none;font-size:10px;color:#9aa0a6;line-height:1.5;
+          background:#1b1b21;border:1px solid #2a2a33;border-radius:5px;padding:6px;margin-top:4px">
+          <b style="color:#eee">Edge</b>：设置 → 系统和性能 → 关闭「使用睡眠标签页节省资源」，效率模式选「从不」<br>
+          <b style="color:#eee">Chrome</b>：设置 → 性能 → 关闭「内存节省程序」，节能模式选「从不」<br>
+          <b style="color:#eee">Firefox</b>：设置 → 常规 → 取消「卸载不常用的标签页」<br>
+          <b style="color:#eee">Safari</b>：设置 → 标签页 → 自动关闭标签页选「从不」<br>
+          <b style="color:#eee">Windows</b>：电源选项里把「使用电池时空闲后关闭硬盘/休眠」设为从不<br>
+          <b style="color:#eee">macOS</b>：系统设置 → 锁定屏幕 → 关闭显示器后不进入睡眠 / 或终端跑 <code>caffeinate -dims</code>
         </div>
         <div style="margin-top:8px;border-top:1px solid #2a2a33;padding-top:7px">
           <div style="font-size:11px;color:#9aa0a6;margin-bottom:4px">AI 答题 · 仅考试给建议</div>
@@ -1507,6 +1751,8 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     batchEl = panel.querySelector('#zna-batch');
     allEl = panel.querySelector('#zna-all');
     audibleEl = panel.querySelector('#zna-audible');
+    parallelEl = panel.querySelector('#zna-parallel');
+    parallelismEl = panel.querySelector('#zna-parallelism');
     llmUrlEl = panel.querySelector('#zna-llm-url');
     llmKeyEl = panel.querySelector('#zna-llm-key');
     llmModelEl = panel.querySelector('#zna-llm-model');
@@ -1586,7 +1832,7 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     modeTxt = panel.querySelector('#zna-modetxt');
 
     // 主按钮：空闲=开始，运行中=停止
-    btnMain.onclick = () => { running ? (stopFlag = true, log('正在停止…')) : run(); };
+    btnMain.onclick = () => { running ? (stopFlag = true, leaseRelease(RUN.curId), slotRelease(), log('正在停止…')) : run(); };
     setToggle.onclick = () => { setOpen = !setOpen; renderPanel(); };
     panel.querySelector('#zna-x').onclick = () => { panel.style.display = 'none'; showLauncher(); };
     panel.querySelector('#zna-refetch').onclick = () => location.reload();
@@ -1598,6 +1844,23 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     };
     batchEl.onchange = e => { CFG.batch = Math.max(1, +e.target.value || 1); saveCfg(); renderPanel(); };
     allEl.onchange = () => { CFG.all = allEl.checked; saveCfg(); renderPanel(); };
+    const hintBtn = panel.querySelector('#zna-hint');
+    if (hintBtn) hintBtn.onclick = () => {
+      const hb = panel.querySelector('#zna-hintbox');
+      hb.style.display = hb.style.display === 'none' ? '' : 'none';
+    };
+
+    parallelEl.onchange = () => {
+      CFG.parallel = parallelEl.checked; saveCfg(); renderPanel();
+      if (!CFG.parallel) { slotRelease(); log('并行已关'); }
+      else log(`并行已开 · 并行度 ${slotLimit()}（多标签会各自领不同的课）`);
+    };
+    parallelismEl.onchange = () => {
+      CFG.parallelism = Math.max(1, Math.min(9, +parallelismEl.value || 2));
+      parallelismEl.value = CFG.parallelism;
+      saveCfg(); renderPanel();
+      log(`并行度设为 ${CFG.parallelism}`);
+    };
     audibleEl.onchange = () => {
       CFG.keepAudible = audibleEl.checked; saveCfg();
       const v = getVideo(); if (v) applyAudible(v);
