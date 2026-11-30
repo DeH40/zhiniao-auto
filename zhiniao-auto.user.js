@@ -1,13 +1,17 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.0.0
+// @version      3.1.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务，双入口（培训班 / 学习地图）× 双模式（快刷 / 慢刷），自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
 // @run-at       document-start
 // @grant        none
 // @license      MIT
+// @homepageURL  https://github.com/DeH40/zhiniao-auto
+// @supportURL   https://github.com/DeH40/zhiniao-auto/issues
+// @downloadURL  https://raw.githubusercontent.com/DeH40/zhiniao-auto/main/zhiniao-auto.user.js
+// @updateURL    https://raw.githubusercontent.com/DeH40/zhiniao-auto/main/zhiniao-auto.user.js
 // ==/UserScript==
 
 /* ------------------------------------------------------------------
@@ -56,7 +60,8 @@
   const logx = (...a) => console.log('%c[知鸟自动]', 'color:#e2004f;font-weight:700', ...a);
 
   // ==================== 状态 ====================
-  let COURSES = [];        // 培训班课程
+  let CLASSES = [];        // 我的培训班（state:1 进行中 / 2 已结束）
+  let COURSES = [];        // 某个培训班下的课程
   let MAPS = [];           // 学习地图
   let GATES = [];          // 当前地图的关卡
   let TASKS = [];          // 当前地图的任务（跨关卡累积）
@@ -70,7 +75,8 @@
       const url = String(u || '');
       this.__zurl = url;
       let target = null;
-      if (url.includes('trainingclass/queryCourse.do')) target = 'classes';
+      if (url.includes('trainingclass/queryCourse.do')) target = 'courses';
+      else if (url.includes('trainingclass/classList.do')) target = 'classes';
       else if (url.includes('studymap/queryStudyMapPushStaffList.do')) target = 'maps';
       else if (url.includes('studymap/queryStudymapGateTask.do')) target = 'tasks';
       else if (url.includes('studymap/queryStudymapGate.do')) target = 'gates';
@@ -94,7 +100,14 @@
   function take(kind, j) {
     const b = j && j.body;
     if (!b) return;
-    if (kind === 'classes' && Array.isArray(b) && b.length) {
+    if (kind === 'classes' && Array.isArray(b.classArr)) {
+      CLASSES = b.classArr.map(c => ({
+        id: c.classId,
+        name: c.classTitle || c.className || '',
+        state: c.classState,                  // 1 进行中 / 2 已结束
+      }));
+      logx('我的培训班', CLASSES.length);
+    } else if (kind === 'courses' && Array.isArray(b) && b.length) {
       COURSES = b.map(c => ({ id: c.courseId, name: c.name, done: !!c.haveLearned }));
       logx('培训班课程', COURSES.length);
     } else if (kind === 'maps' && b.list) {
@@ -257,6 +270,32 @@
     return ok;
   }
 
+  // ==================== 5b. 我的培训班列表入口 ====================
+  // 页面上只有 classId 藏在路由里，卡片本身不带，所以靠 classList.do 抓
+  async function runClassList() {
+    if (!CLASSES.length) await waitFor(() => CLASSES.length, 12);
+    if (!CLASSES.length) { log('没抓到培训班列表，刷新页面重试', 'bad'); return 0; }
+
+    const active = cap(CLASSES.filter(c => +c.state === 1));   // 接口给的是字符串 '1'
+    if (!active.length) { log('没有进行中的培训班', 'ok'); return 0; }
+    log(`进行中 ${active.length} 个培训班`);
+
+    let ok = 0;
+    for (const c of active) {
+      if (stopFlag) break;
+      log(`▸ ${c.name.slice(0, 20)}`);
+      COURSES = [];
+      location.hash = `#/home/myTrainingCourseList/${c.id}`;
+      await sleep(2000);
+      await waitFor(() => COURSES.length, 15);
+      if (!COURSES.length) { log('  课程列表拿不到，跳过', 'bad'); continue; }
+      LIST_HASH = location.hash;
+      ok += await runClass();
+    }
+    location.hash = '#/home/myTrainingClass';
+    return ok;
+  }
+
   // ==================== 6. 学习地图入口 ====================
   // 地图详情页里，关卡的点开才会请求 taskList，所以要逐关点一遍
   async function collectTasks() {
@@ -321,6 +360,7 @@
     const h = location.hash;
     if (h.includes('studyMap') || h.includes('studyDetail')) return 'map';
     if (h.includes('myTrainingCourseList') || h.includes('courseDetail')) return 'class';
+    if (h.includes('myTrainingClass')) return 'classlist';
     return 'unknown';
   }
 
@@ -329,9 +369,12 @@
     running = true; stopFlag = false;
     renderPanel();
     const kind = currentKind() || detect();
-    log(`开始 · ${kind === 'map' ? '学习地图' : '培训班'} · ${CFG.mode === 'fast' ? '快刷' : '慢刷 ' + CFG.rate + 'x'}`);
+    const kindName = kind === 'map' ? '学习地图' : kind === 'classlist' ? '培训班列表' : '培训班';
+    log(`开始 · ${kindName} · ${CFG.mode === 'fast' ? '快刷' : '慢刷 ' + CFG.rate + 'x'}`);
     try {
-      const ok = kind === 'map' ? await runMap() : await runClass();
+      const ok = kind === 'map' ? await runMap()
+               : kind === 'classlist' ? await runClassList()
+               : await runClass();
       log(`本批结束 ${ok} 个`, 'ok');
     } catch (e) {
       log(`✗ ${String(e.message || e).slice(0, 60)}`, 'bad');
@@ -345,6 +388,7 @@
     const h = location.hash;
     if (h.includes('studyMap') || h.includes('studyDetail')) return 'map';
     if (h.includes('myTrainingCourseList')) return 'class';
+    if (h.includes('myTrainingClass')) return 'classlist';
     return null;
   }
 
@@ -365,9 +409,14 @@
   function renderPanel() {
     if (!panel) return;
     const k = currentKind();
-    if (kindEl) kindEl.textContent = k === 'map' ? '学习地图' : k === 'class' ? '培训班' : '未见入口页';
-    const n = k === 'map' ? (TASKS.length || MAPS.length) : COURSES.length;
-    const unit = k === 'map' ? (TASKS.length ? '个任务' : '个地图') : '个课程';
+    if (kindEl) kindEl.textContent =
+      k === 'map' ? '学习地图' : k === 'class' ? '培训班' : k === 'classlist' ? '培训班列表' : '未见入口页';
+    const n = k === 'map' ? (TASKS.length || MAPS.length)
+            : k === 'classlist' ? CLASSES.length
+            : COURSES.length;
+    const unit = k === 'map' ? (TASKS.length ? '个任务' : '个地图')
+               : k === 'classlist' ? '个培训班'
+               : '个课程';
     if (cntEl) cntEl.textContent = n
       ? `已载入 ${n} ${unit} · 本批 ${CFG.all ? '全部' : CFG.batch + ' 个'}`
       : '等待数据…';
@@ -511,7 +560,8 @@
     rateEl.onchange = e => { CFG.rate = Math.min(3, Math.max(1, +e.target.value || 1)); saveCfg(); renderPanel(); };
 
     renderPanel();
-    log(`入口：${currentKind() === 'map' ? '学习地图' : currentKind() === 'class' ? '培训班' : '请打开培训班或学习地图页面'}`);
+    const kk = currentKind();
+    log(`入口：${kk === 'map' ? '学习地图' : kk === 'class' ? '培训班' : kk === 'classlist' ? '培训班列表' : '请打开培训班 / 培训班列表 / 学习地图页面'}`);
   }
 
   // ==================== 启动 ====================
@@ -520,6 +570,7 @@
   window.addEventListener('hashchange', () => { renderPanel(); });
 
   window.__ZNA__ = {
+    get classes() { return CLASSES; },
     get courses() { return COURSES; },
     get maps() { return MAPS; },
     get gates() { return GATES; },

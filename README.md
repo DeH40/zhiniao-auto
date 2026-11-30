@@ -2,7 +2,11 @@
 
 一个 Tampermonkey / Violentmonkey 用户脚本，用于自动化完成 **知鸟（zhi-niao.com）** 学习平台的学习任务。
 
-支持两类入口 × 两种模式，默认**全部刷完**。
+[![Install with Tampermonkey](https://img.shields.io/badge/安装-Tampermonkey-ff6b6b?style=for-the-badge&logo=tampermonkey&logoColor=white)](https://raw.githubusercontent.com/DeH40/zhiniao-auto/main/zhiniao-auto.user.js)
+
+**点上面的按钮即可一键安装**（需先装好 Tampermonkey）。脚本内置 `@updateURL`，以后我更新版本，你那边会自动提示升级。
+
+支持三类入口 × 两种模式，默认**全部刷完**。
 
 ```
                  快刷 (fast)              慢刷 (slow)
@@ -14,7 +18,8 @@
 
 ## 功能
 
-- **双入口**
+- **三入口**（自动识别当前页面）
+  - **我的培训班**：`#/home/myTrainingClass` —— 一次跑完所有「进行中」的培训班
   - **培训班**：`#/home/myTrainingCourseList/{classId}`
   - **学习地图**：`#/home/studyMapList` → `#/home/studyDetail/{studymapId}`
 - **双模式**
@@ -31,9 +36,17 @@
 
 ## 安装
 
-1. 浏览器安装 [Tampermonkey](https://www.tampermonkey.net/)（Edge / Chrome / Firefox 均可）
-2. 新建脚本，把 `zhiniao-auto.user.js` 全部内容粘贴进去，保存
-3. 打开培训班或学习地图页面，左上角出现控制面板
+**方式一（推荐）**：装好 [Tampermonkey](https://www.tampermonkey.net/) 后，直接点顶部徽章或打开
+
+```
+https://raw.githubusercontent.com/DeH40/zhiniao-auto/main/zhiniao-auto.user.js
+```
+
+Tampermonkey 会自动弹出安装页，点「安装」即可。脚本内置 `@updateURL`，以后更新自动提示。
+
+**方式二**：新建脚本，把 `zhiniao-auto.user.js` 全部内容粘贴进去，保存。
+
+装好后打开培训班 / 培训班列表 / 学习地图页面，左上角出现控制面板。
 
 不想装管理器的话，也可以 `F12` → Console 直接粘贴运行（需刷新一次页面让 XHR 钩子生效）。
 
@@ -64,6 +77,11 @@
 ### 数据层级
 
 ```
+我的培训班
+         └ GET  trainingclass/classList.do?curPage=1&numPerPage=30&orderType=1
+                → body.classArr[]，每条一个 classId
+                  classState: '1' 进行中 / '2' 已结束   ← 注意是字符串
+
 培训班   trainingClassId
          └ GET  trainingclass/queryCourse.do?trainingClassId=…
                 → body[]，每条一个 courseId
@@ -102,6 +120,8 @@
 - 若某节课没有视频（纯图文/音频），脚本会超时并跳过
 - 快刷的时间戳痕迹很明显：多节课程的完成间隔只有十几秒，后台一对比 `costTime` 就会露
 - 慢刷总耗时 = 全部时长 ÷ 倍速，几百小时的任务量请自行评估
+- 「我的培训班」入口只处理 `classState === '1'`（进行中）的培训班，已结束的自动跳过
+- 培训班列表接口分页 30 条/页，超过 30 个班的账号只会拿到第一页
 
 ---
 
