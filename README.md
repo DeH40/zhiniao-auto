@@ -371,6 +371,12 @@ const totalMin = sumMin + perMin * (n - known.length);
 
 ---
 
+## 路线图
+
+- **v4.0.0 规划中**：AI 答题助手 —— 见 [ROADMAP-v4.md](ROADMAP-v4.md)
+
+  范围已确认：**弹题自动完成，练习与正式测试只给建议**（自动交卷永不做）。
+
 ## License
 
 MIT
