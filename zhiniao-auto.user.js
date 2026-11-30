@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.10.0
+// @version      3.11.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -242,28 +242,43 @@
    *    后续 React 卸载时会抛 NotFoundError(removeChild)，整个 SPA 白屏。
    *    只做两件事：① 点它自己的按钮让它正常关闭；② 隐藏 + 穿透点击。
    */
+  // 用 CSS 规则而不是行内样式：MUI 每次重渲染会重写 style 属性，
+  // 行内 display:none 会被冲掉，!important 才压得住。
+  let hideStyleInjected = false;
+  function ensureHideStyle() {
+    if (hideStyleInjected || !document.head) return;
+    const st = document.createElement('style');
+    st.id = 'zna-hide-style';
+    st.textContent = '[data-znh-hide="1"]{display:none !important;}'
+                   + '.MuiBackdrop-root[data-znh-hide="1"]{display:none !important;pointer-events:none !important;}';
+    document.head.appendChild(st);
+    hideStyleInjected = true;
+  }
+
   function nukeDialogs(aggressive) {
+    ensureHideStyle();
     document.querySelectorAll('.MuiDialog-root').forEach(el => {
       const t = (el.textContent || '').trim();
       if (KEEP_WORDS.test(t)) return;
       const known = BLOCK_WORDS.test(t);
       if (!known && !(aggressive && t.length < 300)) return;
-      if (el.dataset.znhHidden === '1') return;
 
-      // ① 优先让它自己关：点按钮 / 按 ESC
-      const btn = [...el.querySelectorAll('button,[role="button"],span')].find(b =>
-        b.children.length === 0 &&
-        /^(知道了|确定|好的|我知道了|提交评分|关闭|×|稍后|跳过|不再提示)$/.test((b.textContent || '').trim()));
-      if (btn) { btn.click(); el.dataset.znhHidden = '1'; return; }
+      // ① 每个节点只点一次按钮，给 React 一次自己卸载的机会
+      if (el.dataset.znhClicked !== '1') {
+        const btn = [...el.querySelectorAll('button,[role="button"]')].find(b =>
+          /^(知道了|确定|好的|我知道了|提交评分|关闭|×|稍后|跳过|不再提示)$/.test((b.textContent || '').trim()));
+        if (btn) { el.dataset.znhClicked = '1'; btn.click(); }
+      }
 
-      // ② 关不掉就隐藏 + 让点击穿透，绝不 remove
-      el.style.display = 'none';
-      el.dataset.znhHidden = '1';
+      // ② 打上 CSS 隐藏标记。故意不用"永久跳过"标记——
+      //    平台会反复重弹，每次都重新压一次才压得住。
+      if (el.dataset.znhHide !== '1') {
+        el.dataset.znhHide = '1';
+        logx('隐藏阻塞弹窗：' + t.slice(0, 20));
+      }
       document.querySelectorAll('.MuiBackdrop-root').forEach(b => {
-        b.style.display = 'none';
-        b.style.pointerEvents = 'none';
+        if (b.dataset.znhHide !== '1') b.dataset.znhHide = '1';
       });
-      logx('隐藏阻塞弹窗：' + t.slice(0, 20));
     });
   }
   ['requestFullscreen', 'webkitRequestFullscreen'].forEach(k => {
@@ -274,6 +289,37 @@
     Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
   } catch (e) {}
   setInterval(() => nukeDialogs(running), 800);
+
+  // 播放看门狗：只要在跑，视频被暂停就拉起来（不管走到哪一步、有没有弹窗）
+  let resumeCount = 0, lastResumeLog = 0;
+  setInterval(() => {
+    if (!running) return;
+    const v = getVideo();
+    if (!v || !isFinite(v.duration) || v.duration <= 0 || v.ended) return;
+
+    const wantRate = CFG.mode === 'fast' ? 1 : CFG.rate;
+    if (Math.abs(v.playbackRate - wantRate) > 0.05) {
+      try { v.playbackRate = wantRate; } catch (e) {}
+    }
+
+    if (v.paused) {
+      try { v.muted = true; } catch (e) {}
+      const pr = v.play();
+      if (pr && pr.then) {
+        pr.then(() => {
+          resumeCount++;
+          if (Date.now() - lastResumeLog > 8000) {
+            lastResumeLog = Date.now();
+            log(`检测到暂停，已自动恢复（累计 ${resumeCount} 次）`, 'ok');
+          }
+        }).catch(() => {
+          // 被浏览器自动播放策略拦下时，退而求其次点播放按钮
+          const btn = document.querySelector('.vjs-big-play-button, .vjs-play-control');
+          if (btn) btn.click();
+        });
+      }
+    }
+  }, 1000);
 
   // 白屏看门狗：SPA 崩了（React 容器被清空）就自动重载，避免整批任务陪着一起死
   let lastReload = 0;
