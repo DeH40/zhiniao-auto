@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      3.6.0
+// @version      3.8.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务：我的培训班 / 培训班 / 我的课程 / 学习地图 ×（快刷 | 慢刷），支持耗时预测，自动下一节。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -269,7 +269,7 @@
   function pendingList() {
     const k = currentKind();
     if (k === 'map') return TASKS.filter(t => !t.removed && t.type === 1);
-    if (k === 'classlist') return cap(CLASSES.filter(c => +c.state === 1));
+    if (k === 'classlist') return CLASSES.filter(c => +c.state === 1);
     if (k === 'mycourse') return cap(MYCOURSES.filter(c => !c.done));
     return cap(COURSES.filter(c => !c.done));
   }
@@ -284,9 +284,13 @@
       const known = cls.filter(c => CLS[c.id] && CLS[c.id].n > 0);
       const perN = known.length ? known.reduce((a, c) => a + CLS[c.id].n, 0) / known.length : 0;
       const perM = known.length ? known.reduce((a, c) => a + CLS[c.id].mins, 0) / known.length : 0;
+      // 「每批」= 总共多少节，跨班累计
+      const allN = perN * cls.length;
+      const effN = CFG.all ? allN : Math.min(CFG.batch, allN);
+      const effM = allN > 0 ? perM * cls.length * (effN / allN) : 0;
       return {
-        n: Math.round(perN * cls.length),
-        sumMin: perM * cls.length,
+        n: Math.round(effN),
+        sumMin: effM,
         known: known.length, total: cls.length, byClass: true,
       };
     }
@@ -306,8 +310,9 @@
     const st = stats();
 
     if (running) {
-      const ela = (Date.now() - RUN.start) / 1000;
-      return `已用 ${dur(ela)} · 完成 ${RUN.done}/${RUN.total || '?'}`;
+      const ela = dur((Date.now() - RUN.start) / 1000);
+      const left = Math.max(0, RUN.total - RUN.done);
+      return left ? `剩余 ${left} 节 · 已用 ${ela}` : `收尾中 · 已用 ${ela}`;
     }
 
     if (!st.n) {
@@ -424,7 +429,7 @@
   }
 
   // ==================== 5. 培训班入口 ====================
-  async function runClass() {
+  async function runClass(budget) {
     if (!COURSES.length) {
       if (!location.hash.includes('myTrainingCourseList')) {
         log('先去培训班的课程列表页', 'bad');
@@ -433,7 +438,12 @@
       await waitFor(() => COURSES.length, 10);
     }
     LIST_HASH = location.hash.includes('myTrainingCourseList') ? location.hash : LIST_HASH;
-    const todo = cap(COURSES.filter(c => !c.done));
+    // budget 未定义 = 单独在培训班页运行，按「每批」截断；
+    // 由 runClassList 调用时传剩余总预算，跨班连续消耗
+    const limit = budget === undefined
+      ? (CFG.all ? Infinity : CFG.batch)
+      : budget;
+    const todo = COURSES.filter(c => !c.done).slice(0, Math.max(0, limit));
     if (!todo.length) { log('培训班已全部完成 🎉', 'ok'); return 0; }
 
     let ok = 0;
@@ -500,13 +510,14 @@
     if (!CLASSES.length) await waitFor(() => CLASSES.length, 12);
     if (!CLASSES.length) { log('没抓到培训班列表，刷新页面重试', 'bad'); return 0; }
 
-    const active = cap(CLASSES.filter(c => +c.state === 1));   // 接口给的是字符串 '1'   // 接口给的是字符串 '1'
+    const active = CLASSES.filter(c => +c.state === 1);   // 接口给的是字符串 '1'
     if (!active.length) { log('没有进行中的培训班', 'ok'); return 0; }
     log(`进行中 ${active.length} 个培训班`);
 
     let ok = 0;
+    let budget = CFG.all ? Infinity : CFG.batch;   // 「每批」= 总共刷多少节，跨班累计
     for (const c of active) {
-      if (stopFlag) break;
+      if (stopFlag || budget <= 0) break;
       log(`▸ ${c.name.slice(0, 20)}`);
       COURSES = [];
       location.hash = `#/home/myTrainingCourseList/${c.id}`;
@@ -514,7 +525,9 @@
       await waitFor(() => COURSES.length, 15);
       if (!COURSES.length) { log('  课程列表拿不到，跳过', 'bad'); continue; }
       LIST_HASH = location.hash;
-      ok += await runClass();
+      const got = await runClass(budget);
+      ok += got;
+      if (isFinite(budget)) budget -= got;
     }
     location.hash = '#/home/myTrainingClass';
     return ok;
@@ -634,7 +647,9 @@
   }
 
   // ==================== 8. 面板 ====================
-  let panel, statusEl, logEl, btnRun, btnStop, cntEl, modeEl, kindEl, rateEl, batchEl, allEl, etaEl;
+  let panel, statusEl, logEl, cntEl, modeEl, kindEl, rateEl, batchEl, allEl, etaEl;
+  let btnMain, progWrap, progBar, progTxt, setBox, setToggle, modeTxt;
+  let setOpen = true;          // 设置区是否展开
 
   function log(msg, cls) {
     logx(msg);
@@ -643,32 +658,63 @@
     d.textContent = msg;
     d.style.cssText = `padding:1px 0;color:${{ ok: '#4ade80', bad: '#f87171' }[cls] || '#9aa0a6'}`;
     logEl.prepend(d);
-    while (logEl.children.length > 8) logEl.lastChild.remove();
+    while (logEl.children.length > 6) logEl.lastChild.remove();
   }
   const setStatus = t => { if (statusEl) statusEl.textContent = t; };
+
+  const KIND_TXT = { map: '学习地图', class: '培训班', classlist: '培训班列表', mycourse: '我的课程' };
 
   function renderPanel() {
     if (!panel) return;
     const k = currentKind();
-    if (kindEl) kindEl.textContent = {
-      map: '学习地图', class: '培训班', classlist: '培训班列表',
-      mycourse: '我的课程',
-    }[k] || '未见入口页';
-    const n = k === 'map' ? (TASKS.length || MAPS.length)
-            : k === 'classlist' ? CLASSES.length
-            : k === 'mycourse' ? MYCOURSES.length
-            : COURSES.length;
-    const unit = k === 'map' ? (TASKS.length ? '个任务' : '个地图')
-               : k === 'classlist' ? '个培训班'
-               : '个课程';
-    if (cntEl) cntEl.textContent = n
-      ? `已载入 ${n} ${unit} · 本批 ${CFG.all ? '全部' : CFG.batch + ' 个'}`
-      : '等待数据…';
-    if (etaEl) {
-      etaEl.textContent = estText() || (!n ? '' : '本批无可处理项');
+    const st = stats();
+
+    if (kindEl) kindEl.textContent = KIND_TXT[k] || '—';
+    if (modeTxt) modeTxt.textContent = CFG.mode === 'fast' ? '快刷' : `慢刷 ${CFG.rate}x`;
+
+    // 计数：统一按「节」
+    if (cntEl) {
+      if (running && RUN.total) {
+        cntEl.textContent = `${Math.max(0, RUN.total - RUN.done)} 节剩余（共 ${RUN.total} 节）`;
+      } else {
+        cntEl.textContent = st.n ? `${st.n} 节待处理`
+          : (st.total ? '本批无可处理项' : '等待数据…');
+      }
     }
-    if (btnRun) { btnRun.textContent = running ? '运行中…' : '开始本批'; btnRun.disabled = running; }
-    if (btnStop) btnStop.disabled = !running;
+
+    // 耗时预测：当前模式在前
+    if (etaEl) {
+      const fast = `快刷 ≈ ${dur(Math.max(st.n, 1) * CFG.fastPer)}`;
+      const slow = st.sumMin > 0 ? `慢刷 ${CFG.rate}x ≈ ${dur(st.sumMin * 60 / CFG.rate)}` : '慢刷 片长未知';
+      let line = CFG.mode === 'fast' ? `${fast} · ${slow}` : `${slow} · ${fast}`;
+      if (running) line = estText();
+      etaEl.textContent = st.n || running ? line : '';
+    }
+
+    // 进度条
+    if (progWrap) {
+      const show = running && RUN.total > 0;
+      progWrap.style.display = show ? '' : 'none';
+      if (show) {
+        progBar.style.width = Math.min(100, RUN.done / RUN.total * 100) + '%';
+        progTxt.textContent = `${RUN.done} / ${RUN.total}`;
+      }
+    }
+
+    // 主按钮：一个按钮干两件事
+    if (btnMain) {
+      btnMain.textContent = running ? '⏹  停止' : `▶  开始刷课${st.n ? '（' + st.n + ' 节）' : ''}`;
+      btnMain.style.background = running ? '#3a3a44' : '#e2004f';
+      btnMain.style.borderColor = running ? '#555' : '#e2004f';
+    }
+
+    // 设置区：运行中自动收起
+    if (setBox) setBox.style.display = (setOpen && !running) ? '' : 'none';
+    if (setToggle) {
+      setToggle.style.display = running ? 'none' : '';
+      setToggle.textContent = (setOpen ? '▾' : '▸') + ' 设置';
+    }
+
     if (modeEl) modeEl.querySelectorAll('button').forEach(b => {
       const on = b.dataset.m === CFG.mode;
       b.style.background = on ? '#e2004f' : '#26262e';
@@ -684,58 +730,73 @@
     panel = document.createElement('div');
     panel.id = 'zna-panel';
     panel.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-        <b id="zna-drag" style="color:#e2004f;cursor:move;flex:1">知鸟自动刷课 ⠿</b>
-        <span id="zna-min" style="cursor:pointer;color:#888;padding:0 5px">─</span>
-        <span id="zna-x" style="cursor:pointer;color:#888;padding:0 4px">✕</span>
-      </div>
-      <div style="font-size:11px;color:#9aa0a6;margin-bottom:2px">入口 <b id="zna-kind" style="color:#e2004f">…</b></div>
-      <div id="zna-cnt" style="font-size:11px;color:#9aa0a6;margin-bottom:4px">等待数据…</div>
-      <div id="zna-eta" style="font-size:11px;color:#e0b341;margin-bottom:3px;min-height:14px"></div>
-      <div id="zna-st" style="font-size:11px;color:#4aa8ff;margin-bottom:6px;min-height:14px"></div>
-
-      <div style="display:flex;gap:5px;margin-bottom:5px;align-items:center">
-        <span style="font-size:11px;color:#9aa0a6;width:28px">模式</span>
-        <span id="zna-mode" style="display:flex;gap:4px;flex:1">
-          <button data-m="fast" style="flex:1">快刷</button>
-          <button data-m="slow" style="flex:1">慢刷</button>
-        </span>
+      <div style="display:flex;align-items:center;margin-bottom:8px">
+        <b id="zna-drag" style="color:#fff;font-size:13px;cursor:move;flex:1">知鸟自动刷课 ⠿</b>
+        <span id="zna-min" style="cursor:pointer;color:#888;padding:0 6px">─</span>
+        <span id="zna-x" style="cursor:pointer;color:#888">✕</span>
       </div>
 
-      <div style="display:flex;gap:5px;margin-bottom:5px;align-items:center">
-        <span style="font-size:11px;color:#9aa0a6;width:28px">每批</span>
-        <input id="zna-batch" type="number" min="1" max="999" value="${CFG.batch}"
-          style="width:44px;background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:2px 4px;font-size:11px">
-        <span style="font-size:11px;color:#9aa0a6">个</span>
-        <label id="zna-allwrap" style="display:flex;align-items:center;gap:3px;font-size:11px;
-          color:#eee;cursor:pointer;margin-left:auto;border:1px solid #3a3a44;border-radius:5px;padding:2px 7px">
-          <input id="zna-all" type="checkbox" style="margin:0;accent-color:#e2004f" ${CFG.all ? 'checked' : ''}> 全部
-        </label>
+      <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:3px">
+        <span style="color:#9aa0a6">入口 <b id="zna-kind" style="color:#e2004f">—</b></span>
+        <span id="zna-modetxt" style="color:#9aa0a6">—</span>
       </div>
 
-      <div style="display:flex;gap:5px;margin-bottom:6px;align-items:center">
-        <span style="font-size:11px;color:#9aa0a6;width:28px">倍速</span>
-        <input id="zna-rate" type="number" min="1" max="2" step="0.25" value="${CFG.rate}"
-          style="width:44px;background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:2px 4px;font-size:11px">
-        <span style="font-size:11px;color:#9aa0a6">x（慢刷用）</span>
+      <div id="zna-cnt" style="font-size:12px;color:#eee;margin-bottom:2px">等待数据…</div>
+      <div id="zna-eta" style="font-size:11px;color:#e0b341;margin-bottom:6px"></div>
+
+      <div id="zna-progwrap" style="display:none;margin-bottom:6px">
+        <div style="height:5px;background:#2a2a33;border-radius:3px;overflow:hidden">
+          <div id="zna-progbar" style="height:100%;width:0;background:#e2004f;transition:width .3s"></div>
+        </div>
+        <div id="zna-progtxt" style="font-size:10px;color:#8b8f96;margin-top:3px"></div>
       </div>
 
-      <div style="display:flex;gap:5px;margin-bottom:6px">
-        <button id="zna-run" style="flex:2">开始本批</button>
-        <button id="zna-stop" style="flex:1" disabled>停止</button>
-      </div>
-      <button id="zna-refetch" style="width:100%;margin-bottom:6px">刷新页面重载数据</button>
+      <div id="zna-st" style="font-size:11px;color:#4aa8ff;margin-bottom:7px;min-height:13px"></div>
 
-      <div id="zna-log" style="font-size:11px;line-height:1.5;max-height:130px;overflow:auto;
-           border-top:1px solid #2a2a33;padding-top:5px"></div>`;
+      <button id="zna-main" style="width:100%;padding:9px 0;border-radius:7px;border:1px solid #e2004f;
+        background:#e2004f;color:#fff;font-size:14px;font-weight:700;cursor:pointer;
+        letter-spacing:.5px">▶  开始刷课</button>
+
+      <div id="zna-settoggle" style="font-size:11px;color:#8b8f96;cursor:pointer;
+        margin:8px 0 5px;user-select:none">▾ 设置</div>
+
+      <div id="zna-set">
+        <div style="display:flex;gap:5px;margin-bottom:5px;align-items:center">
+          <span style="font-size:11px;color:#9aa0a6;width:28px">模式</span>
+          <span id="zna-mode" style="display:flex;gap:4px;flex:1">
+            <button data-m="fast" style="flex:1">快刷</button>
+            <button data-m="slow" style="flex:1">慢刷</button>
+          </span>
+        </div>
+        <div style="display:flex;gap:5px;margin-bottom:5px;align-items:center">
+          <span style="font-size:11px;color:#9aa0a6;width:28px">倍速</span>
+          <input id="zna-rate" type="number" min="1" max="2" step="0.25" value="${CFG.rate}"
+            style="width:46px;background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:2px 4px;font-size:11px">
+          <span style="font-size:11px;color:#9aa0a6">x（仅慢刷）</span>
+        </div>
+        <div style="display:flex;gap:5px;align-items:center">
+          <span style="font-size:11px;color:#9aa0a6;width:28px">每批</span>
+          <input id="zna-batch" type="number" min="1" max="999" value="${CFG.batch}"
+            style="width:46px;background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:2px 4px;font-size:11px">
+          <span style="font-size:11px;color:#9aa0a6">节</span>
+          <label style="display:flex;align-items:center;gap:3px;font-size:11px;color:#eee;
+            cursor:pointer;margin-left:auto;border:1px solid #3a3a44;border-radius:5px;padding:2px 7px">
+            <input id="zna-all" type="checkbox" style="margin:0;accent-color:#e2004f" ${CFG.all ? 'checked' : ''}> 全部
+          </label>
+        </div>
+        <button id="zna-refetch" style="width:100%;margin-top:7px">刷新页面重载数据</button>
+      </div>
+
+      <div id="zna-log" style="font-size:10px;line-height:1.5;max-height:96px;overflow:auto;
+        border-top:1px solid #2a2a33;margin-top:7px;padding-top:5px"></div>`;
 
     Object.assign(panel.style, {
-      position: 'fixed', top: '90px', left: '10px', zIndex: 2147483647, width: '258px',
-      padding: '10px 12px', borderRadius: '10px', background: 'rgba(18,18,22,.95)',
+      position: 'fixed', top: '90px', left: '10px', zIndex: 2147483647, width: '236px',
+      padding: '11px 12px', borderRadius: '10px', background: 'rgba(18,18,22,.96)',
       color: '#eee', font: '12px -apple-system,Helvetica,Arial,sans-serif',
       boxShadow: '0 8px 28px rgba(0,0,0,.5)', border: '1px solid #2a2a33',
     });
-    panel.querySelectorAll('button').forEach(b => Object.assign(b.style, {
+    panel.querySelectorAll('#zna-set button').forEach(b => Object.assign(b.style, {
       padding: '5px 8px', borderRadius: '5px', border: '1px solid #3a3a44',
       background: '#26262e', color: '#eee', cursor: 'pointer', fontSize: '11px',
     }));
@@ -743,58 +804,24 @@
 
     statusEl = panel.querySelector('#zna-st');
     logEl = panel.querySelector('#zna-log');
-    etaEl = panel.querySelector('#zna-eta');
     cntEl = panel.querySelector('#zna-cnt');
-    btnRun = panel.querySelector('#zna-run');
-    btnStop = panel.querySelector('#zna-stop');
     modeEl = panel.querySelector('#zna-mode');
     kindEl = panel.querySelector('#zna-kind');
     rateEl = panel.querySelector('#zna-rate');
     batchEl = panel.querySelector('#zna-batch');
     allEl = panel.querySelector('#zna-all');
+    etaEl = panel.querySelector('#zna-eta');
+    btnMain = panel.querySelector('#zna-main');
+    progWrap = panel.querySelector('#zna-progwrap');
+    progBar = panel.querySelector('#zna-progbar');
+    progTxt = panel.querySelector('#zna-progtxt');
+    setBox = panel.querySelector('#zna-set');
+    setToggle = panel.querySelector('#zna-settoggle');
+    modeTxt = panel.querySelector('#zna-modetxt');
 
-    // ---- 拖拽（免得挡住页面上的「已学习」等标签）----
-    try {
-      const pos = JSON.parse(localStorage.getItem('zna.pos') || 'null');
-      if (pos) { panel.style.left = pos.l; panel.style.top = pos.t; }
-    } catch (e) {}
-    (function makeDraggable() {
-      const handle = panel.querySelector('#zna-drag');
-      let sx = 0, sy = 0, ox = 0, oy = 0, dragging = false;
-      handle.addEventListener('mousedown', e => {
-        dragging = true;
-        const r = panel.getBoundingClientRect();
-        sx = e.clientX; sy = e.clientY; ox = r.left; oy = r.top;
-        panel.style.left = r.left + 'px'; panel.style.top = r.top + 'px';
-        e.preventDefault();
-      });
-      document.addEventListener('mousemove', e => {
-        if (!dragging) return;
-        panel.style.left = Math.max(0, ox + e.clientX - sx) + 'px';
-        panel.style.top = Math.max(0, oy + e.clientY - sy) + 'px';
-      });
-      document.addEventListener('mouseup', () => {
-        if (!dragging) return;
-        dragging = false;
-        try {
-          localStorage.setItem('zna.pos', JSON.stringify({
-            l: panel.style.left, t: panel.style.top,
-          }));
-        } catch (e) {}
-      });
-    })();
-
-    // ---- 折叠 ----
-    let mini = false;
-    panel.querySelector('#zna-min').onclick = () => {
-      mini = !mini;
-      [...panel.children].forEach((c, i) => { if (i > 0) c.style.display = mini ? 'none' : ''; });
-      panel.style.width = mini ? '150px' : '258px';
-      panel.querySelector('#zna-min').textContent = mini ? '▢' : '─';
-    };
-
-    btnRun.onclick = () => run();
-    btnStop.onclick = () => { stopFlag = true; log('正在停止…'); };
+    // 主按钮：空闲=开始，运行中=停止
+    btnMain.onclick = () => { running ? (stopFlag = true, log('正在停止…')) : run(); };
+    setToggle.onclick = () => { setOpen = !setOpen; renderPanel(); };
     panel.querySelector('#zna-x').onclick = () => { panel.remove(); panel = null; };
     panel.querySelector('#zna-refetch').onclick = () => location.reload();
 
@@ -802,15 +829,51 @@
       const m = e.target.closest('button')?.dataset.m;
       if (!m) return;
       CFG.mode = m; saveCfg(); renderPanel();
-      log(`模式：${m === 'fast' ? '快刷' : '慢刷'}`);
     };
     batchEl.onchange = e => { CFG.batch = Math.max(1, +e.target.value || 1); saveCfg(); renderPanel(); };
     allEl.onchange = () => { CFG.all = allEl.checked; saveCfg(); renderPanel(); };
     rateEl.onchange = e => { CFG.rate = Math.min(3, Math.max(1, +e.target.value || 1)); saveCfg(); renderPanel(); };
 
+    // 拖拽
+    try {
+      const pos = JSON.parse(localStorage.getItem('zna.pos') || 'null');
+      if (pos) { panel.style.left = pos.l; panel.style.top = pos.t; }
+    } catch (e) {}
+    (function draggable() {
+      const h = panel.querySelector('#zna-drag');
+      let sx = 0, sy = 0, ox = 0, oy = 0, on = false;
+      h.addEventListener('mousedown', e => {
+        on = true;
+        const r = panel.getBoundingClientRect();
+        sx = e.clientX; sy = e.clientY; ox = r.left; oy = r.top;
+        panel.style.left = r.left + 'px'; panel.style.top = r.top + 'px';
+        e.preventDefault();
+      });
+      document.addEventListener('mousemove', e => {
+        if (!on) return;
+        panel.style.left = Math.max(0, ox + e.clientX - sx) + 'px';
+        panel.style.top = Math.max(0, oy + e.clientY - sy) + 'px';
+      });
+      document.addEventListener('mouseup', () => {
+        if (!on) return;
+        on = false;
+        try { localStorage.setItem('zna.pos', JSON.stringify({ l: panel.style.left, t: panel.style.top })); } catch (e) {}
+      });
+    })();
+
+    // 折叠（只留标题栏）
+    let mini = false;
+    panel.querySelector('#zna-min').onclick = () => {
+      mini = !mini;
+      [...panel.children].forEach((c, i) => { if (i > 0) c.style.display = mini ? 'none' : ''; });
+      panel.style.width = mini ? '150px' : '236px';
+      panel.querySelector('#zna-min').textContent = mini ? '▢' : '─';
+      if (!mini) renderPanel();
+    };
+
     renderPanel();
     const kk = currentKind();
-    log(`入口：${kk === 'map' ? '学习地图' : kk === 'class' ? '培训班' : kk === 'classlist' ? '培训班列表' : '请打开培训班 / 培训班列表 / 学习地图页面'}`);
+    log(`入口：${KIND_TXT[kk] || '请打开培训班 / 培训班列表 / 我的课程 / 学习地图'}`);
   }
 
   // ==================== 启动 ====================
