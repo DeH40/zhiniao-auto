@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      4.4.2
+// @version      4.4.3
 // @description  知鸟 zhi-niao.com 自动完成学习任务（培训班/我的课程/学习地图）+ V4 AI 答题助手（考试只给建议，绝不代替交卷）。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -1109,13 +1109,15 @@
 
   const LLM_PROMPT = (q) => {
     const multi = /多選|多选/.test(q.type || '');
+    const judge = /判斷|判断/.test(q.type || '');
     return `你是课程答题助手。请从选项中选出正确答案。
 
 只输出一个 json 对象，不要任何多余文字：
 {"choice": ${multi ? '[1,3]' : '1'}, "confidence": 0.8, "why": "<30 字以内依据>"}
 
 规则：
-- 题型是「${q.type || '单选题'}」${multi ? '，是多选题，choice 必须是数组，可含多个序号' : '，是单选题，choice 必须是单个整数'}
+- 题型是「${q.type || '单选题'}」${judge ? '，是判断题，choice 必须是单个整数（1=正确/对，2=错误/错）'
+      : multi ? '，是多选题，choice 必须是数组，可含多个序号' : '，是单选题，choice 必须是单个整数'}
 - choice 用选项序号（从 1 开始），必须落在 1~${q.opts.length} 之间
 - confidence 是 0~1 的小数，表示你有多确定
 
@@ -1224,11 +1226,19 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
 
   // 题型文案在 bundle 里只有这三种（单/多选/判断），用文本匹配而不是哈希类名
   const TYPE_RE = /^(單選題|多选题|多選題|單選|多选|判断題|判斷題|判断题|填空題|填空|簡答題|简答)$/;
+  /**
+   * 题型标签（jss289）实测在 `.exam_question_box` 的**父级**里，
+   * 所以作用域必须从题目容器 [id] 开始，而不是 box 内部。
+   */
   function detectType(box) {
-    const scope = box || document.body;
-    const el = [...scope.querySelectorAll('div,span,label')].find(e =>
-      e.children.length === 0 && TYPE_RE.test((e.textContent || '').trim()));
-    return el ? el.textContent.trim() : '';
+    const holder = box && box.closest ? box.closest('[id]') : null;
+    const scopes = [holder, box, document].filter(Boolean);
+    for (const sc of scopes) {
+      const el = [...sc.querySelectorAll('div,span,label')].find(e =>
+        e.children.length === 0 && TYPE_RE.test((e.textContent || '').trim()));
+      if (el) return el.textContent.trim();
+    }
+    return '';
   }
   const isMulti = t => /多選|多选|复选|複選/.test(t || '');
 
@@ -1263,7 +1273,7 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
       };
     }).filter(o => o.text);
     if (!qid || !stem || !opts.length) return null;
-    const type = detectType(box) || '選擇題';
+    const type = detectType(holder || box) || '選擇題';
     return { qid, stem, opts, type, multi: isMulti(type) };
   }
 

@@ -267,7 +267,7 @@ faceImgUploaded: null       recognitionStatus: 0    isAutoSubmit: 0
 
 - ✅ LLM 客户端（`GM_xmlhttpRequest` 绕 CORS，无 GM 时回落 `fetch` 便于本地 mock 测试）
 - ✅ JSON mode + 400 回退 + 修复重试 + 收紧解析
-- ✅ 单选/多选统一 schema
+- ✅ 单选 / 多选 / 判断三种题型；题型标签在 `.exam_question_box` 的**父级** `div[id]` 里，作用域要从那里开始找
 - ✅ 考试页扫描：`.exam_question_box` → 容器 `id` 去重 → 串行请求
 - ✅ 建议卡：题干 + 建议选项 + 置信度配色 + 解析 + `[填入 X（不提交）]`；**标题栏可拖拽**，位置记忆在 `localStorage.zna.aipos`，越界自动夹回
 - ✅ 反作弊体检：`invigilationLevel > 0` 或要求人脸/签名 → 直接停手
