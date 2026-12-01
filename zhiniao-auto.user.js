@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知鸟自动刷课 · 培训班 / 学习地图 (ZhiNiao Auto)
 // @namespace    local.zhiniao.auto
-// @version      4.4.3
+// @version      4.5.0
 // @description  知鸟 zhi-niao.com 自动完成学习任务（培训班/我的课程/学习地图）+ V4 AI 答题助手（考试只给建议，绝不代替交卷）。
 // @match        https://www.zhi-niao.com/*
 // @match        https://*.zhi-niao.com/*
@@ -63,6 +63,9 @@
     keepAudible: false, // 后台保活：极低音量占住音频输出，避免后台计时器被节流（会有一点点声音）
     parallel: false,    // 多标签并行：用 localStorage 租约分工，各标签领不同的课
     parallelism: 2,     // 并行度：同时最多有几个标签在跑，多出来的排队
+    autoAnswer: false,  // 考试自动答题：自动填入 + 自动下一题（永不交卷）
+    autoMinConf: 0.6,   // 自动答题的置信阈值，低于此值停下来等人
+    autoNextDelay: 1200,// 填入后隔多久点下一题(ms)
   };
   try { Object.assign(CFG, JSON.parse(localStorage.getItem('zna.cfg') || '{}')); } catch (e) {}
   const saveCfg = () => { try { localStorage.setItem('zna.cfg', JSON.stringify(CFG)); } catch (e) {} };
@@ -1380,32 +1383,66 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
 
     if (advice) {
       d.querySelector('#zna-ai-fill').onclick = () => {
-        const cur = readExamQuestion();
-        if (!cur || cur.qid !== q.qid) { renderAdvice(q, 'error', null, '题目已切换，请重新查询'); return; }
-
-        const want = advice.idxs.map(i => cur.opts[i - 1]).filter(Boolean);
-        const picked = [];
-
-        if (!cur.multi) {
-          // 单选/判断：点目标项，平台会自动取消其它项
-          const t = want[0];
-          if (t && t.row) { t.row.click(); picked.push(t.key); }
-        } else {
-          // 多选：只补选没选的，绝不撤销用户已选的（避免手滑反选）
-          want.forEach(t => {
-            if (!t.row) return;
-            const noEl = t.noEl;
-            if (!optionSelected(noEl)) { t.row.click(); picked.push(t.key); }
-          });
-        }
-
-        if (!picked.length) {
-          log('目标项已处于选中状态，无需操作', 'ok');
-        } else {
-          log(`已${cur.multi ? '补选' : '填入'} ${picked.join('')}（未提交）`, 'ok');
-        }
+        const r = applyAdvice(q, advice);
+        if (!r.ok) { renderAdvice(q, 'error', null, r.reason); return; }
+        log(r.picked.length
+          ? `已${r.multi ? '补选' : '填入'} ${r.picked.join('')}（未提交）`
+          : '目标项已处于选中状态，无需操作', 'ok');
       };
     }
+  }
+
+  // 把建议落到选项上（手动点按钮和自动模式共用）
+  function applyAdvice(q, advice) {
+    const cur = readExamQuestion();
+    if (!cur || cur.qid !== q.qid) return { ok: false, reason: '题目已切换，请重新查询' };
+    const picked = [];
+    if (!cur.multi) {
+      const t = cur.opts[advice.idxs[0] - 1];   // 单选/判断：平台会自动取消其它项
+      if (t && t.row) { t.row.click(); picked.push(t.key); }
+    } else {
+      advice.idxs.forEach(i => {                 // 多选：只补选没选的，绝不撤销
+        const t = cur.opts[i - 1];
+        if (!t || !t.row) return;
+        if (!optionSelected(t.noEl)) { t.row.click(); picked.push(t.key); }
+      });
+    }
+    return { ok: true, picked, multi: cur.multi };
+  }
+
+  // 点「下一题」。注意：**永远不碰「交卷」**
+  function examNext() {
+    const el = [...document.querySelectorAll('div,span,button,a')].find(e =>
+      e.children.length === 0 && /^(下一題|下一题)$/.test((e.textContent || '').trim()));
+    if (!el) return false;
+    const target = el.closest('button,a,[role="button"]') || el;   // 平台这里就是普通 div，别往上找父级
+    const cls = ((target.className || '') + ' ' + (el.className || '')).toString();
+    if (/disabled/i.test(cls)) return false;
+    if (target.getAttribute('aria-disabled') === 'true') return false;
+    try { if (getComputedStyle(target).pointerEvents === 'none') return false; } catch (e) {}
+    target.click();
+    return true;
+  }
+
+  const AUTO = { qid: '', count: 0, stopped: '' };
+
+  function maybeAuto(q, advice) {
+    if (!CFG.autoAnswer) return;
+    if (AUTO.qid === q.qid) return;                       // 这题已经处理过
+    if (advice.confidence < CFG.autoMinConf) {
+      AUTO.stopped = q.qid;
+      log(`自动答题暂停：置信 ${Math.round(advice.confidence * 100)}% < 阈值 ${Math.round(CFG.autoMinConf * 100)}%，等你确认`, 'bad');
+      return;
+    }
+    const r = applyAdvice(q, advice);
+    if (!r.ok) return;
+    AUTO.qid = q.qid;
+    AUTO.count++;
+    log(`[自动 ${AUTO.count}] ${advice.keys} · 置信 ${Math.round(advice.confidence * 100)}%`, 'ok');
+    setTimeout(() => {
+      if (!CFG.autoAnswer) return;
+      if (!examNext()) log('已是最后一题（或下一题不可用），请检查后自己交卷', 'ok');
+    }, CFG.autoNextDelay || 1200);
   }
 
   async function scanExam() {
@@ -1432,6 +1469,7 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
       EXAM.seen.set(q.qid, { state: 'ok', advice });
       renderAdvice(q, 'ok', advice);
       log(`第 ${q.qid} 题 → 建议 ${advice.keys}（${Math.round(advice.confidence * 100)}%）`);
+      maybeAuto(q, advice);
     } catch (e) {
       EXAM.seen.set(q.qid, { state: 'error', err: e.message });
       renderAdvice(q, 'error', null, e.message);
@@ -1547,7 +1585,8 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     document.body.appendChild(launcher);
   }
   let liveRate, liveRateVal, parallelEl, parallelismEl;
-  let aiToggleEl, aiSetEl, aiStateEl, aiSetOpen = false;   // AI 配置区默认折叠
+  let aiToggleEl, aiSetEl, aiStateEl, aiSetOpen = false;
+  let autoAnsEl, autoConfEl;   // AI 配置区默认折叠
   let llmUrlEl, llmKeyEl, llmModelEl, llmTestBtn, llmStEl, llmPasteBtn;
   let btnMain, progWrap, progBar, progTxt, setBox, setToggle, modeTxt;
   let setOpen = true;          // 设置区是否展开
@@ -1677,9 +1716,16 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     // AI 配置区：默认折叠，标题里显示是否已配置
     if (aiSetEl) aiSetEl.style.display = aiSetOpen ? '' : 'none';
     if (aiToggleEl) aiToggleEl.firstChild.textContent = (aiSetOpen ? '▾ ' : '▸ ') + 'AI 答题配置 · ';
+    if (autoAnsEl) autoAnsEl.checked = CFG.autoAnswer;
+    if (autoConfEl) {
+      autoConfEl.value = CFG.autoMinConf;
+      autoConfEl.disabled = !CFG.autoAnswer;
+      autoConfEl.style.opacity = CFG.autoAnswer ? 1 : .4;
+    }
     if (aiStateEl) {
       const ready = !!(LLM.apiKey && LLM.baseURL);
-      aiStateEl.textContent = ready ? `已配置（${LLM.model || '默认模型'}）` : '未配置';
+      aiStateEl.textContent = (ready ? `已配置（${LLM.model || '默认模型'}）` : '未配置')
+        + (CFG.autoAnswer ? ' · 自动答题' : '');
       aiStateEl.style.color = ready ? '#4ade80' : '#e0b341';
     }
     if (parallelismEl) {
@@ -1804,6 +1850,22 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
           <input id="zna-llm-model" placeholder="模型名" style="width:100%;box-sizing:border-box;margin-bottom:4px;
             background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:3px 5px;font-size:11px">
           <button id="zna-llm-test" style="width:100%">测试连接</button>
+
+          <div style="display:flex;gap:5px;margin-top:7px;align-items:center">
+            <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:#eee;cursor:pointer">
+              <input id="zna-autoans" type="checkbox" style="margin:0;accent-color:#e2004f" ${CFG.autoAnswer ? 'checked' : ''}>
+              自动答题（自动填入 + 下一题）
+            </label>
+          </div>
+          <div style="display:flex;gap:5px;margin-top:4px;align-items:center">
+            <span style="font-size:11px;color:#9aa0a6">置信阈值</span>
+            <input id="zna-autoconf" type="number" min="0" max="1" step="0.05" value="${CFG.autoMinConf}"
+              style="width:54px;background:#1b1b21;border:1px solid #3a3a44;color:#eee;border-radius:4px;padding:2px 4px;font-size:11px">
+            <span style="font-size:10px;color:#5f6368">低于此值停下等你</span>
+          </div>
+          <div style="font-size:10px;color:#f87171;line-height:1.4;margin-top:4px">
+            自动答题不会点「交卷」，答完请自己检查并提交。
+          </div>
           <div id="zna-llm-st" style="font-size:10px;color:#8b8f96;margin-top:4px;line-height:1.4"></div>
           </div>
         </div>
@@ -1865,6 +1927,22 @@ ${q.opts.map((o, i) => `${i + 1}. ${o.text}`).join('\n')}`;
     llmKeyEl = panel.querySelector('#zna-llm-key');
     llmModelEl = panel.querySelector('#zna-llm-model');
     llmTestBtn = panel.querySelector('#zna-llm-test');
+    autoAnsEl = panel.querySelector('#zna-autoans');
+    autoConfEl = panel.querySelector('#zna-autoconf');
+    autoAnsEl.onchange = () => {
+      CFG.autoAnswer = autoAnsEl.checked; saveCfg(); renderPanel();
+      if (CFG.autoAnswer) {
+        AUTO.qid = ''; AUTO.stopped = '';
+        log('自动答题已开：自动填入 + 自动下一题（永不交卷）', 'ok');
+      } else {
+        log('自动答题已关');
+      }
+    };
+    autoConfEl.onchange = () => {
+      CFG.autoMinConf = Math.min(1, Math.max(0, +autoConfEl.value || 0));
+      autoConfEl.value = CFG.autoMinConf;
+      saveCfg(); renderPanel();
+    };
     llmPasteBtn = panel.querySelector('#zna-llm-paste');
     llmStEl = panel.querySelector('#zna-llm-st');
     llmUrlEl.value = LLM.baseURL;
